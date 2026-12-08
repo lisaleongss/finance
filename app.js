@@ -1,5 +1,5 @@
-import * as L from './logic.js';
-import { createStore, isConfigured } from './store.js';
+import * as L from './logic.js?v=2';
+import { createStore, isConfigured } from './store.js?v=2';
 
 // ---------- icons ----------
 const P = {
@@ -48,21 +48,54 @@ const today = () => new Date();
 let S;            // undefined = loading, null = signed in but no data yet, object = data
 let user = null;
 let store = null;
-const ui = { route: 'month', monthKey: null, period: 'year', modal: null, planKey: null, draft: null, closeKey: null, closeDraft: null, bankId: null, authMode: 'in', authError: '', toastMsg: '', booted: false };
+const ui = { inviteCode: '', hhError: '', route: 'month', monthKey: null, period: 'year', modal: null, planKey: null, draft: null, closeKey: null, closeDraft: null, bankId: null, authMode: 'in', authError: '', toastMsg: '', booted: false };
 
 function normalize(s) {
   const e = L.emptyState();
   s.settings = { ...e.settings, ...(s.settings || {}) };
   for (const k of ['banks', 'commitments', 'pots', 'moves']) s[k] = s[k] || [];
   s.savings = { ...e.savings, ...(s.savings || {}) };
-  s.months = s.months || {}; s.fx = s.fx || {};
+  s.months = s.months || {}; s.fx = s.fx || {}; s.householdId = s.householdId || null;
   return s;
 }
-function mutate(fn) { fn(S); if (store) store.save(S); render(); }
+// ---------- household (shared accounts with a partner) ----------
+const hh = { id: null, off: null, data: null, shared: { accounts: [], entries: [] }, members: {}, err: '', lastPub: '', pubTimer: null };
+const sharedAccounts = () => hh.shared?.accounts || [];
+const shAcc = (id) => sharedAccounts().find((a) => a.id === id);
+const myName = () => S?.settings?.displayName || (user?.email ? user.email.split('@')[0] : 'Me');
+const memberName = (uid) => hh.data?.names?.[uid] || 'Partner';
+const myUid = () => store?.household?.uid?.();
+function connectHousehold() {
+  if (!store) return;
+  const want = S?.householdId || null;
+  if (want === hh.id) return;
+  if (hh.off) { hh.off(); hh.off = null; }
+  Object.assign(hh, { id: want, data: null, shared: { accounts: [], entries: [] }, members: {}, err: '', lastPub: '' });
+  if (!want || !store) return;
+  hh.off = store.household.subscribe(want, {
+    onHousehold: (d) => { hh.data = d; publishContrib(); render(); },
+    onShared: (d) => { hh.shared = { accounts: d.accounts || [], entries: d.entries || [] }; render(); },
+    onMembers: (m) => { hh.members = m; render(); },
+    onGone: () => { if (S?.householdId === want) { S.householdId = null; store.save(S); } connectHousehold(); render(); },
+    onError: (e) => { hh.err = e?.message || 'Could not reach the shared accounts.'; render(); }
+  });
+}
+function publishContrib() {
+  if (!S?.householdId || !store || !hh.data) return;
+  const c = L.computeContrib(S); const j = JSON.stringify(c);
+  if (j === hh.lastPub) return; hh.lastPub = j;
+  clearTimeout(hh.pubTimer); hh.pubTimer = setTimeout(() => store.household.saveContrib(S.householdId, c).catch((e) => { hh.lastPub = ''; hh.err = e?.message || ''; }), 500);
+}
+function saveShared(fn) {
+  const d = { accounts: sharedAccounts().map((a) => ({ ...a })), entries: hh.shared.entries.map((x) => ({ ...x })) }; fn(d);
+  hh.shared = d; render(); // show it straight away; the live listener brings in the saved version
+  return store.household.updateShared(S.householdId, fn).catch((e) => toast((e?.code || '').includes('unavailable') ? 'You seem to be offline. Shared changes need a connection.' : (e?.message || 'Could not save shared accounts')));
+}
+function mutate(fn) { fn(S); if (store) store.save(S); publishContrib(); render(); }
 function toast(msg) { ui.toastMsg = msg; render(); clearTimeout(toast.t); toast.t = setTimeout(() => { ui.toastMsg = ''; render(); }, 2600); }
 const bankOf = (id) => S.banks.find((b) => b.id === id);
 const bankName = (id) => bankOf(id)?.name || 'No bank';
-const potName = (id) => id === 'savings' ? 'Savings' : (S.pots.find((p) => p.id === id)?.name || 'Unknown');
+const potName = (id) => id === 'savings' ? 'Savings' : String(id).startsWith('sh:') ? (shAcc(id.slice(3))?.name || 'Shared account') : (S.pots.find((p) => p.id === id)?.name || 'Unknown');
 const activeBanks = () => S.banks.filter((b) => !b.archived);
 
 function applyAccent() {
@@ -161,7 +194,7 @@ function planLive() {
 }
 
 const trackables = () => [...S.commitments.filter((c) => c.track).map((c) => ({ ...c, planned: 'c' })), ...S.pots.filter((p) => p.kind === 'spend').map((p) => ({ ...p, planned: 'p' }))];
-function destOptions() { return [['savings', 'Savings'], ...S.pots.filter((p) => p.kind !== 'spend').map((p) => [p.id, p.name]), ['keep', 'Keep in budget']]; }
+function destOptions() { return [['savings', 'Savings'], ...S.pots.filter((p) => p.kind !== 'spend').map((p) => [p.id, p.name]), ...sharedAccounts().map((a) => ['sh:' + a.id, a.name + ' (shared)']), ['keep', 'Keep in budget']]; }
 function closeMoves() {
   const d = ui.closeDraft; const tot = {};
   for (const [id, e] of Object.entries(d.left)) { const v = L.parseNum(e.left); if (e.dest && e.dest !== 'keep' && v) tot[e.dest] = (tot[e.dest] || 0) + v; }
@@ -187,6 +220,46 @@ function closeView() {
   <button class="btn primary" data-act="closeNext">Next: plan ${L.monthLabel(L.addMonths(key, 1))}${ico('arrow', 18, 2.4)}</button></main>`;
 }
 
+function togetherSection() {
+  if (!S.householdId) return '';
+  const accs = sharedAccounts(); const key = ui.monthKey || L.activeMonth(today(), S.settings.salaryDay);
+  const me = myUid(); const members = hh.members || {};
+  const people = Object.keys(hh.data?.names || {}); if (me && !people.includes(me)) people.unshift(me);
+  const cards = accs.map((a) => {
+    const sm = L.sharedSummary(a, members, hh.shared.entries, key);
+    if (a.type === 'spend') {
+      const rows = people.map((u) => `<div class="between" style="font-size:13.5px"><span class="muted">${esc(u === me ? myName() : memberName(u))}</span><span class="num" style="font-weight:600">${L.fmt(sm.month[u] || 0)}</span></div>`).join('');
+      return `<div class="card pad" style="display:flex;flex-direction:column;gap:12px"><div class="row"><div class="ic acc">${ico(a.icon, 19)}</div><div class="grow"><div class="t" style="font-weight:700">${esc(a.name)}</div><div class="s muted" style="font-size:12.5px">Shared spending · paid in for ${L.monthLabel(key)}</div></div><div class="num" style="font-size:18px;font-weight:800">${L.fmt(sm.monthTotal)}</div></div>
+      <div style="display:flex;flex-direction:column;gap:6px">${rows}</div>
+      <button class="btn link" style="height:36px" data-act="openModal" data-type="shacc" data-id="${a.id}">Edit account</button></div>`;
+    }
+    const rows = people.map((u) => `<div class="between" style="font-size:13.5px"><span class="muted">${esc(u === me ? myName() : memberName(u))}</span><span class="num" style="font-weight:600">${L.fmt(sm.per[u] || 0)}${sm.month[u] ? ` <span class="muted" style="font-weight:500">· +${L.fmt(sm.month[u])} this month</span>` : ''}</span></div>`).join('');
+    const led = hh.shared.entries.filter((e) => e.accountId === a.id).slice(-3).reverse().map((e) => `<div class="between" style="font-size:12.5px"><span class="muted">${esc(e.note || (e.amount < 0 ? 'Withdrawal' : 'Added'))} · ${esc(e.date)}</span><span class="num ${e.amount < 0 ? 'neg' : 'pos'}">${L.fmtSigned(e.amount)}</span></div>`).join('');
+    return `<div class="card pad" style="display:flex;flex-direction:column;gap:12px"><div class="row"><div class="ic acc">${ico(a.icon, 19)}</div><div class="grow"><div class="t" style="font-weight:700">${esc(a.name)}</div><div class="s muted" style="font-size:12.5px">Shared · both of you</div></div><div class="num" style="font-size:18px;font-weight:800">${L.fmt(sm.balance)}</div></div>
+    <div style="display:flex;flex-direction:column;gap:6px">${rows}${a.opening ? `<div class="between" style="font-size:13.5px"><span class="muted">Starting balance</span><span class="num" style="font-weight:600">${L.fmt(a.opening)}</span></div>` : ''}${sm.ledger ? `<div class="between" style="font-size:13.5px"><span class="muted">Other adds and withdrawals</span><span class="num" style="font-weight:600">${L.fmtSigned(sm.ledger)}</span></div>` : ''}</div>${led ? `<div style="display:flex;flex-direction:column;gap:4px;border-top:1px dashed #33373F;padding-top:10px">${led}</div>` : ''}
+    <div class="grid2"><button class="btn ghost small" data-act="openModal" data-type="shmove" data-id="${a.id}" data-mode="add">${ico('plus', 15, 2.4)}Add</button><button class="btn ghost small" data-act="openModal" data-type="shmove" data-id="${a.id}" data-mode="withdraw">${ico('minus', 15, 2.4)}Withdraw</button></div>
+    <button class="btn link" style="height:36px" data-act="openModal" data-type="shacc" data-id="${a.id}">Edit account</button></div>`;
+  }).join('');
+  return `<div><h2 style="margin:6px 0 10px">Together</h2><div style="display:flex;flex-direction:column;gap:12px">${cards || '<div class="card pad muted" style="font-size:13.5px;line-height:1.5">No shared accounts yet. Add one, then link your own bank to it in Settings → bank → "Shared account".</div>'}<button class="btn ghost" data-act="openModal" data-type="shacc" data-id="new">${ico('plus', 16, 2.2)}Add shared account</button>${hh.err ? `<div class="muted" style="font-size:12.5px;color:var(--bad)">${esc(hh.err)}</div>` : ''}</div></div>`;
+}
+
+function householdCard() {
+  const inp = (n, ph, v = '') => `<span class="input"><input name="${n}" value="${esc(v)}" placeholder="${ph}" autocomplete="off" style="font-weight:500;font-size:15px"></span>`;
+  const nameRow = `<form data-form="myname" class="row" style="gap:8px"><label class="grow field" style="margin:0">Your name here${inp('name', 'e.g. Lisa', S.settings.displayName || '')}</label><button class="btn ghost small" type="submit" style="align-self:flex-end">Save</button></form>`;
+  if (S.householdId) {
+    const people = Object.entries(hh.data?.names || {}); const full = people.length >= 2;
+    return `<div class="card pad" style="display:flex;flex-direction:column;gap:14px">${nameRow}
+    <div class="muted" style="font-size:13.5px">Connected: ${people.map(([u, n]) => esc(n) + (u === myUid() ? ' (you)' : '')).join(' + ') || '…'}</div>
+    ${full ? '' : `${ui.inviteCode ? `<div style="padding:14px;border-radius:12px;background:var(--accent-soft);text-align:center"><div class="muted" style="font-size:12px">Invite code, one use</div><div class="num" style="font-size:28px;font-weight:800;letter-spacing:3px;color:var(--accent)">${esc(ui.inviteCode)}</div><div class="muted" style="font-size:12px;margin-top:4px">Send this to your partner. They enter it under Settings → Household.</div></div>` : ''}<button class="btn primary" data-act="makeInvite">${ico('users', 17)}${ui.inviteCode ? 'New invite code' : 'Invite my partner'}</button>`}
+    <button class="btn danger" data-act="leaveHousehold">Leave household</button></div>`;
+  }
+  return `<div class="card pad" style="display:flex;flex-direction:column;gap:14px">${nameRow}
+  <button class="btn primary" data-act="createHousehold">${ico('users', 17)}Create a household</button>
+  <div class="muted" style="font-size:12.5px;text-align:center">or</div>
+  <form data-form="join" class="row" style="gap:8px"><label class="grow field" style="margin:0">Join with a code${inp('code', 'ABCD2345')}</label><button class="btn ghost small" type="submit" style="align-self:flex-end">Join</button></form>
+  ${ui.hhError ? `<div style="font-size:13px;color:var(--bad)">${esc(ui.hhError)}</div>` : ''}</div>`;
+}
+
 function potsView() {
   const pb = L.potBalances(S); const latest = Object.keys(S.months).sort().pop(); const lm = latest ? S.months[latest] : null;
   const total = Object.values(pb).reduce((a, b) => a + b, 0);
@@ -209,10 +282,12 @@ function potsView() {
     for (const x of m.closed.extras || []) hist.push({ date: m.closed.at, label: potName(x.dest), sub: x.label, amount: x.amount });
   }
   hist.sort((a, b) => (a.date < b.date ? 1 : -1));
+  const together = togetherSection();
   return `<main class="screen"><div><div class="eyebrow">Running balances</div><h1 style="margin-top:4px">Pots</h1></div>
   <div class="card pad"><div class="eyebrow">Set aside in total</div><div class="num" style="font-size:36px;font-weight:800;letter-spacing:-1px;margin-top:2px">${L.fmt(total)}</div><div class="sub">All pots and savings, in € · separate accounts are listed below</div>
     <div class="grid2" style="margin-top:16px"><button class="btn primary small" style="width:100%" data-act="openModal" data-type="move" data-mode="add">${ico('plus', 16, 2.4)}Add money</button><button class="btn ghost small" style="width:100%" data-act="openModal" data-type="move" data-mode="withdraw">${ico('minus', 16, 2.4)}Withdraw</button></div></div>
   ${S.pots.filter((p) => p.kind !== 'spend').map(card).join('')}${sav}
+  ${together}
   ${sep ? `<div><h2 style="margin:6px 0 10px">Other accounts</h2>${sep}</div>` : ''}
   <div><h2 style="margin:6px 0 10px">Recent moves</h2><div class="card list">${hist.slice(0, 8).map((h) => `<div class="li"><div class="grow"><div class="t" style="font-size:14.5px">${esc(h.label)}</div><div class="s">${esc(h.sub)} · ${esc(h.date)}</div></div><div class="num ${h.amount < 0 ? 'neg' : 'pos'} t">${L.fmtSigned(h.amount)}</div></div>`).join('') || '<div class="li muted">Nothing yet. Close a month or add money to a pot.</div>'}</div></div>
   </main>${navBar()}`;
@@ -254,6 +329,7 @@ function settingsView() {
   <div>${h('Accent colour')}<div class="card pad"><div class="swatches" role="radiogroup" aria-label="Accent colour">${ACCENTS.map(([n, c]) => `<button class="sw" role="radio" aria-checked="${c.toLowerCase() === a.toLowerCase()}" aria-label="${n}" data-act="accent" data-c="${c}" style="background:${c};${c.toLowerCase() === a.toLowerCase() ? `box-shadow:0 0 0 2px var(--card),0 0 0 4px ${c}` : ''}">${c.toLowerCase() === a.toLowerCase() ? ico('check', 18, 3) .replace('stroke="currentColor"', 'stroke="#0B0C0F"') : ''}</button>`).join('')}</div>
     <div style="font-size:13px;color:var(--muted);margin-top:12px"><b style="color:var(--text)">${name}</b> · <i>used for buttons, pots and highlights</i></div></div></div>
   <div>${h('Banks &amp; spaces')}<div class="card list">${banks || '<div class="li muted">No banks yet</div>'}<button class="li" style="justify-content:center;border-top:1px dashed #33373F;min-height:46px;color:var(--accent);font-weight:700;font-size:13.5px" data-act="openBank" data-id="new">${ico('plus', 15, 2.2)}Add bank or space</button></div></div>
+  ${store.household ? `<div>${h('Household')}${householdCard()}</div>` : ''}
   <div>${h('Payday &amp; data')}<div class="card list">
     <label class="li" style="min-height:56px"><span class="grow t">Salary day</span><span class="input right" style="width:80px;height:40px"><input class="num" type="number" min="1" max="31" value="${S.settings.salaryDay}" data-change="salaryDay" aria-label="Salary day"></span></label>
     <div class="li" style="min-height:56px"><span class="grow t">Currency</span><span class="muted t">EUR (€)</span></div>
@@ -290,6 +366,7 @@ function bankView() {
       <div class="field" style="color:var(--soft)">Paid out<div class="rseg" style="grid-template-columns:repeat(2,minmax(0,1fr));height:48px;padding:3px;background:var(--field)">${rc('payout', 'month', 'Monthly', b.payout === 'month')}${rc('payout', 'quarter', 'Quarterly', b.payout === 'quarter')}</div></div></div>
     <div style="padding:14px;border-radius:12px;background:var(--card)"><div style="font-size:13px;color:var(--soft)" id="i-label">Expected on ${ie.end.getDate()} ${L.monthLabel(L.monthKeyOf(ie.end), true)}</div><div class="num pos" id="i-amt" style="font-size:30px;font-weight:800;letter-spacing:-.5px;margin-top:2px">≈ ${L.fmt(ie.amount, cur, 2)}</div><div class="num muted" id="i-basis" style="font-size:12.5px;margin-top:4px"></div><div class="num muted" id="i-year" style="font-size:12.5px;margin-top:2px"></div></div>
     <div class="sub tilt" style="font-size:12px;line-height:1.5;margin:0">An estimate. It assumes the balance stays the same, and your bank may deduct tax first.</div></div>
+  ${S.householdId ? `<label class="field">Shared account <i style="font-weight:500">(what you pay into it counts as your share)</i><span class="input"><select name="sharedAccountId"><option value="">None, this is just mine</option>${sharedAccounts().map((a) => `<option value="${a.id}" ${b.sharedAccountId === a.id ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}</select></span></label>` : ''}
   <div class="card list"><label class="li" style="min-height:56px"><span class="grow t">Shared with partner</span><input type="checkbox" name="shared" ${b.shared ? 'checked' : ''}></label>
     <label class="li" style="min-height:56px"><span class="grow"><span class="t" style="display:block">Keep separate from totals</span><span class="s" style="display:block">Listed under "Other accounts", not added to pot totals</span></span><input type="checkbox" name="separate" ${b.separate || (!isNew && b.currency !== 'EUR') ? 'checked' : ''}></label>
     <label class="field" style="padding:12px 14px 14px">Note<span class="input"><input name="note" value="${esc(b.note)}" placeholder="e.g. standing order on the 28th" style="font-weight:500;font-size:14.5px"></span></label></div>
@@ -334,10 +411,23 @@ function modalView() {
     <label class="field">Note <i style="font-weight:500">(optional)</i><span class="input"><input name="note" placeholder="${w ? 'e.g. Trip to Lisbon' : 'e.g. birthday money'}" style="font-weight:500;font-size:15px"></span></label>
     <input type="hidden" name="mode" value="${m.mode}"><button class="btn primary" type="submit">${w ? 'Withdraw' : 'Add'}</button>`);
   }
+  if (m.type === 'shacc') {
+    const a = m.id === 'new' ? { name: '', icon: 'home', opening: '', type: 'save' } : shAcc(m.id) || { name: '', icon: 'home', type: 'save' };
+    return wrap(m.id === 'new' ? 'Add shared account' : 'Edit shared account', `<label class="field">Name<span class="input"><input name="name" value="${esc(a.name)}" placeholder="e.g. Rent + groceries" required></span></label>
+    <div class="picker" role="radiogroup" aria-label="Icon">${PICK.map((k) => `<label><input type="radio" name="icon" value="${k}" aria-label="${k}" ${a.icon === k ? 'checked' : ''}><span>${ico(k, 20, 1.9)}</span></label>`).join('')}</div>
+    <div class="rseg" style="grid-template-columns:repeat(2,minmax(0,1fr))">${rc('type', 'save', 'Saving up', a.type !== 'spend')}${rc('type', 'spend', 'Spending', a.type === 'spend')}</div>
+    <div class="muted" style="font-size:12.5px;line-height:1.5;margin-top:-6px">Saving up (e.g. vacation): shows a running balance. Spending (e.g. rent + groceries): shows what each of you paid in this month.</div>
+    <label class="field">Balance before you started tracking <i style="font-weight:500">(saving up only)</i><span class="input"><span>€</span><input class="num" name="opening" inputmode="decimal" value="${a.opening || ''}" placeholder="0"></span></label>
+    <button class="btn primary" type="submit">Save</button>${m.id === 'new' ? '' : `<button type="button" class="btn danger" data-act="removeShared" data-id="${m.id}">Remove</button>`}`);
+  }
+  if (m.type === 'shmove') { const w = m.mode === 'withdraw';
+    return wrap((w ? 'Withdraw from ' : 'Add to ') + (shAcc(m.id)?.name || 'account'), `<label class="field">Amount<span class="input big hl"><span>€</span><input class="num" name="amount" inputmode="decimal" placeholder="0" required></span></label>
+    <label class="field">Note <i style="font-weight:500">(optional)</i><span class="input"><input name="note" placeholder="${w ? 'e.g. Flights' : 'e.g. birthday money'}" style="font-weight:500;font-size:15px"></span></label>
+    <input type="hidden" name="mode" value="${m.mode}"><button class="btn primary" type="submit">${w ? 'Withdraw' : 'Add'}</button>`); }
   if (m.type === 'extra') return wrap('Extra income or cost', `<div class="rseg" style="grid-template-columns:repeat(2,minmax(0,1fr))">${rc('sign', '1', 'Extra income', true)}${rc('sign', '-1', 'Surprise cost', false)}</div>
     <label class="field">What was it?<span class="input"><input name="label" placeholder="e.g. Tax refund" required></span></label>
     <label class="field">Amount<span class="input big hl"><span>€</span><input class="num" name="amount" inputmode="decimal" placeholder="0" required></span></label>
-    <label class="field">Goes to / paid from<span class="input"><select name="dest">${[['savings', 'Savings'], ...S.pots.filter((p) => p.kind !== 'spend').map((p) => [p.id, p.name])].map(([id, n]) => `<option value="${id}">${esc(n)}</option>`).join('')}</select></span></label>
+    <label class="field">Goes to / paid from<span class="input"><select name="dest">${[['savings', 'Savings'], ...S.pots.filter((p) => p.kind !== 'spend').map((p) => [p.id, p.name]), ...sharedAccounts().map((a) => ['sh:' + a.id, a.name + ' (shared)'])].map(([id, n]) => `<option value="${id}">${esc(n)}</option>`).join('')}</select></span></label>
     <button class="btn primary" type="submit">Add</button>`);
   return '';
 }
@@ -431,6 +521,18 @@ function act(name, d, el, ev) {
     case 'exportJson': download('finance-backup.json', JSON.stringify(S, null, 2), 'application/json'); break;
     case 'exportCsv': exportCsv(); break;
     case 'signOut': store.signOut(); break;
+    case 'createHousehold': {
+      store.household.create(myName()).then((id) => { mutate((s) => { s.householdId = id; }); connectHousehold(); toast('Household created'); }).catch((e) => { ui.hhError = e?.message || 'Could not create the household.'; render(); }); break;
+    }
+    case 'makeInvite': store.household.makeInvite(S.householdId).then((c) => { ui.inviteCode = c; render(); }).catch((e) => toast(e?.message || 'Could not make a code')); break;
+    case 'leaveHousehold': {
+      if (!confirm('Leave the household? You will no longer see the shared accounts, and your partner will no longer see what you pay in.')) break;
+      const id = S.householdId; store.household.leave(id).catch(() => {}).finally(() => { mutate((s) => { s.householdId = null; for (const b of s.banks) b.sharedAccountId = null; }); ui.inviteCode = ''; connectHousehold(); }); break;
+    }
+    case 'removeShared': {
+      if (!confirm('Remove this shared account for both of you?')) break;
+      saveShared((x) => { x.accounts = x.accounts.filter((a) => a.id !== d.id); x.entries = x.entries.filter((e) => e.accountId !== d.id); }); ui.modal = null; render(); break;
+    }
     case 'clearLocal': if (confirm('Delete all data stored on this device?')) { store.clear(); S = null; ui.route = 'month'; render(); } break;
     case 'authMode': ui.authMode = ui.authMode === 'in' ? 'up' : 'in'; ui.authError = ''; render(); break;
     case 'reset': {
@@ -483,11 +585,26 @@ function submit(form) {
   } else if (kind === 'extra') {
     const v = Math.abs(L.parseNum(f.get('amount'))); const label = String(f.get('label') || '').trim(); if (!v || !label) return;
     ui.closeDraft.extras.push({ id: L.uid(), label, amount: v * Number(f.get('sign')), dest: f.get('dest') }); ui.modal = null; render();
+  } else if (kind === 'myname') {
+    const n = String(f.get('name') || '').trim().slice(0, 30); mutate((s) => { s.settings.displayName = n; });
+    if (S.householdId) store.household.setName(S.householdId, n || 'Me').catch(() => {}); toast('Saved');
+  } else if (kind === 'join') {
+    const code = String(f.get('code') || '').toUpperCase().replace(/[^A-Z0-9]/g, ''); if (!code) return; ui.hhError = '';
+    store.household.join(code, myName()).then((id) => { mutate((s) => { s.householdId = id; }); connectHousehold(); toast('Joined'); })
+      .catch((e) => { ui.hhError = (e?.code || '').includes('invalid-code') || (e?.code || '').includes('permission') || (e?.code || '').includes('not-found') ? 'That code did not work. Check it, or ask for a new one.' : (e?.code || '').includes('full') ? 'That household already has two people.' : (e?.message || 'Could not join.'); render(); });
+  } else if (kind === 'shacc') {
+    const m = ui.modal; const name = String(f.get('name') || '').trim(); if (!name) return;
+    const v = { name, icon: f.get('icon') || 'home', type: f.get('type') === 'spend' ? 'spend' : 'save', opening: L.parseNum(f.get('opening')) };
+    const nid = m.id === 'new' ? L.uid() : m.id;
+    saveShared((x) => { const ex = x.accounts.find((a) => a.id === nid); if (!ex) x.accounts.push({ id: nid, ...v }); else Object.assign(ex, v); }); ui.modal = null; render();
+  } else if (kind === 'shmove') {
+    const v = Math.abs(L.parseNum(f.get('amount'))); if (!v) return; const w = f.get('mode') === 'withdraw'; const id = ui.modal.id;
+    const eid = L.uid(); saveShared((x) => { if (!x.entries.some((e) => e.id === eid)) x.entries.push({ id: eid, accountId: id, date: L.isoDate(today()), amount: w ? -v : v, note: String(f.get('note') || '').trim(), by: myUid() }); }); ui.modal = null; render(); toast(w ? 'Withdrawal logged' : 'Money added');
   } else if (kind === 'bank') {
     const name = String(f.get('name') || '').trim(); if (!name) { toast('Give the bank a name'); return; }
     const cur = (String(f.get('custom') || '').toUpperCase().trim().slice(0, 3)) || f.get('currency') || 'EUR';
     const bal = String(f.get('balance') || '').trim(); const rate = String(f.get('rate') || '').trim(); const type = f.get('type') || 'account';
-    const nb = { name, icon: f.get('icon') || 'bank', type, parent: type === 'space' ? (f.get('parent') || null) : null, currency: cur, balance: bal === '' ? null : L.parseNum(bal), rate: rate === '' ? null : L.parseRate(rate), payout: f.get('payout') || 'month', shared: f.get('shared') === 'on', separate: f.get('separate') === 'on', note: String(f.get('note') || '').trim() };
+    const nb = { name, icon: f.get('icon') || 'bank', type, parent: type === 'space' ? (f.get('parent') || null) : null, currency: cur, balance: bal === '' ? null : L.parseNum(bal), rate: rate === '' ? null : L.parseRate(rate), payout: f.get('payout') || 'month', shared: f.get('shared') === 'on', sharedAccountId: f.get('sharedAccountId') || null, separate: f.get('separate') === 'on', note: String(f.get('note') || '').trim() };
     const fxr = L.parseRate(f.get('fxrate'));
     mutate((s) => {
       if (ui.bankId === 'new') s.banks.push({ id: L.uid(), archived: false, ...nb }); else Object.assign(s.banks.find((x) => x.id === ui.bankId), nb);
@@ -522,8 +639,8 @@ document.addEventListener('change', (e) => {
 (async function boot() {
   applyAccent();
   store = await createStore({
-    onAuth: (u) => { if (u?.error) { toast(u.error); return; } user = u; ui.booted = true; if (!u) S = undefined; else if (S === undefined && store?.mode !== 'local') render(); render(); },
-    onState: (s) => { S = s === undefined ? undefined : (s ? normalize(s) : null); if (ui.booted || store) render(); if (S && !ui.fxDone) { ui.fxDone = true; refreshFx(false); } }
+    onAuth: (u) => { if (u?.error) { toast(u.error); return; } user = u; ui.booted = true; if (!u) { S = undefined; connectHousehold(); } else if (S === undefined && store?.mode !== 'local') render(); render(); },
+    onState: (s) => { S = s === undefined ? undefined : (s ? normalize(s) : null); if (ui.booted || store) render(); if (S && !ui.fxDone) { ui.fxDone = true; refreshFx(false); } connectHousehold(); }
   });
-  ui.booted = true; render();
+  ui.booted = true; connectHousehold(); render();
 })();

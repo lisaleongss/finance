@@ -191,13 +191,16 @@ export function summarize(s, key) {
   const funSpent = spendPots.reduce((t, p) => t + (m.amounts[p.id] || 0) - leftOf(p.id), 0);
   const savePots = s.pots.filter((p) => p.kind === 'save');
   const investPots = s.pots.filter((p) => p.kind === 'invest');
-  const moved = Object.values(left).reduce((t, e) => t + (e.dest && e.dest !== 'keep' ? e.left || 0 : 0), 0);
-  const saved = savePots.reduce((t, p) => t + (m.amounts[p.id] || 0), 0) + c.savings + moved;
+  const isSh = (d) => typeof d === 'string' && d.startsWith('sh:');
+  const moved = Object.values(left).reduce((t, e) => t + (e.dest && e.dest !== 'keep' && !isSh(e.dest) ? e.left || 0 : 0), 0);
+  const toShared = Object.values(left).reduce((t, e) => t + (isSh(e.dest) ? e.left || 0 : 0), 0);
+  const saved = savePots.reduce((t, p) => t + (m.amounts[p.id] || 0), 0) + c.savings + moved + toShared;
   const invested = investPots.reduce((t, p) => t + (m.amounts[p.id] || 0), 0);
   const split = [{ label: 'Commitments', amount: commitSpent, kept: false }];
   for (const p of spendPots) split.push({ label: p.name, amount: (m.amounts[p.id] || 0) - leftOf(p.id), kept: false });
   for (const p of [...investPots, ...savePots]) split.push({ label: p.name, amount: m.amounts[p.id] || 0, kept: true });
   split.push({ label: 'Savings', amount: c.savings + moved, kept: true });
+  if (toShared) split.push({ label: 'Shared accounts', amount: toShared, kept: true });
   return { key, closed: !!m.closed, salary: c.salary, spent: commitSpent + funSpent, funPlanned, funSpent, saved, invested, split };
 }
 export function sumSummaries(list) {
@@ -209,3 +212,45 @@ export function sumSummaries(list) {
   }
   return out;
 }
+
+// ---------- sharing ----------
+// What this person puts into each shared account, per month, derived from their own plan.
+// Items whose bank is linked to a shared account count in full, minus leftover moved elsewhere,
+// plus leftover moved *into* a shared account ("sh:<id>").
+export function computeContrib(s) {
+  const out = {};
+  const add = (acc, key, amt, closed) => { out[acc] ??= {}; out[acc][key] ??= { amt: 0, closed }; out[acc][key].amt += amt; };
+  const linked = (bankId) => s.banks.find((b) => b.id === bankId)?.sharedAccountId || null;
+  for (const [key, m] of Object.entries(s.months)) {
+    const closed = !!m.closed;
+    for (const it of [...s.commitments, ...s.pots]) {
+      const acc = linked(it.bankId); if (!acc) continue;
+      let amt = m.amounts[it.id] || 0;
+      const l = m.closed?.left?.[it.id];
+      if (l && l.dest && l.dest !== 'keep') amt -= l.left || 0;
+      add(acc, key, amt, closed);
+    }
+    for (const l of Object.values(m.closed?.left || {})) if (typeof l.dest === 'string' && l.dest.startsWith('sh:')) add(l.dest.slice(3), key, l.left || 0, true);
+    for (const x of m.closed?.extras || []) if (typeof x.dest === 'string' && x.dest.startsWith('sh:')) add(x.dest.slice(3), key, x.amount || 0, true);
+  }
+  for (const a of Object.keys(out)) for (const k of Object.keys(out[a])) out[a][k].amt = round2(out[a][k].amt);
+  return out;
+}
+// members: { [uid]: { contrib } }, entries: [{accountId, amount}], returns what the Together section shows.
+export function sharedSummary(acc, members, entries, activeKey) {
+  const per = {}, month = {};
+  for (const [uid, md] of Object.entries(members || {})) {
+    const byMonth = md?.contrib?.[acc.id] || {};
+    per[uid] = Object.values(byMonth).reduce((t, x) => t + (x.closed ? x.amt : 0), 0);
+    month[uid] = byMonth[activeKey]?.amt || 0;
+  }
+  const ledger = (entries || []).filter((e) => e.accountId === acc.id).reduce((t, e) => t + (e.amount || 0), 0);
+  const contributed = Object.values(per).reduce((a, b) => a + b, 0);
+  return { per, month, monthTotal: Object.values(month).reduce((a, b) => a + b, 0), ledger, contributed, balance: (acc.opening || 0) + contributed + ledger };
+}
+export const newCode = (len = 8) => {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; let out = '';
+  const buf = new Uint32Array(len); (globalThis.crypto || { getRandomValues: (b) => b.forEach((_, i) => { b[i] = Math.floor(Math.random() * 4294967296); }) }).getRandomValues(buf);
+  for (const n of buf) out += alphabet[n % alphabet.length];
+  return out;
+};

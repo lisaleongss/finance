@@ -1,3 +1,4 @@
+// Firebase web-app config. These values are not secret; the database rules protect your data.
 export const firebaseConfig = {
   apiKey: "AIzaSyCm3vWMafXglnhrKFn-dsFjVO1wwmQ5JkY",
   authDomain: "myfinances-dd9ae.firebaseapp.com",
