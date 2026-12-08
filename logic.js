@@ -25,17 +25,16 @@ export function parseNum(s) {
   return isNaN(v) ? 0 : (neg ? -v : v);
 }
 export const parseRate = (s) => { const v = parseFloat(String(s ?? '').replace(',', '.').replace(/[^\d.\-]/g, '')); return isNaN(v) ? 0 : v; };
-const nf0 = new Intl.NumberFormat('en-US', { maximumFractionDigits: 0 });
 const nf2 = new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 export const SYMBOLS = { EUR: '€', MYR: 'RM', USD: '$', GBP: '£', SGD: 'S$' };
 export const symbol = (cur) => SYMBOLS[cur] || cur;
-export function fmt(v, cur = 'EUR', dec = 0) {
+export function fmt(v, cur = 'EUR') { // always two decimals
   const s = symbol(cur);
-  const n = (dec ? nf2 : nf0).format(Math.abs(dec ? v : Math.round(v)));
+  const n = nf2.format(Math.abs(v));
   const sp = s.length > 1 ? ' ' : '';
   return (v < 0 && Math.round(Math.abs(v) * 100) > 0 ? '−' : '') + s + sp + n;
 }
-export const fmtSigned = (v, cur = 'EUR', dec = 0) => (v > 0 ? '+' : '') + fmt(v, cur, dec);
+export const fmtSigned = (v, cur = 'EUR') => (v > 0 ? '+' : '') + fmt(v, cur);
 export const round2 = (v) => Math.round(v * 100) / 100;
 
 // ---------- months ----------
@@ -136,7 +135,6 @@ export function deductionDates(item, today = new Date()) {
   return out;
 }
 export const isTracked = (s, it) => (s.pots.includes(it) ? it.kind === 'spend' : !!it.track);
-const hasDeduct = (it) => !!(it.deduct && it.deduct.amount > 0);
 
 // Balances are derived from: starting balance + confirmed months (once their payday has come) + month-end updates
 // + recurring charges + manual changes. Deriving keeps reopening/editing consistent.
@@ -161,11 +159,10 @@ export function potBalances(s, today = new Date()) {
           bal[it.id] -= amt - left; // what was spent
           if (l && l.dest && l.dest !== 'keep') { bal[it.id] -= left; if (bal[l.dest] !== undefined) bal[l.dest] += left; }
         }
-      } else if (!s.pots.includes(it) && !hasDeduct(it)) bal[it.id] -= amt; // paid straight away
+      } else if (!s.pots.includes(it)) bal[it.id] -= amt; // commitment: paid straight away
     }
     for (const x of m.closed?.extras || []) if (bal[x.dest] !== undefined) bal[x.dest] += x.amount || 0;
   }
-  for (const it of items) if (hasDeduct(it)) bal[it.id] -= deductionDates(it, today).length * it.deduct.amount;
   for (const mv of s.moves) if (bal[mv.potId] !== undefined) bal[mv.potId] += mv.amount || 0;
   for (const k of Object.keys(bal)) bal[k] = round2(bal[k]);
   return bal;
@@ -181,35 +178,17 @@ export function planDefaults(s, key) {
   return { salary: prev.salary || s.settings.salary || 0, amounts };
 }
 
-// Total wealth. Counts per account: the pots/commitments you include, plus money in the account that no pot holds
-// (only known when you type the account's real balance). An account switched off counts nothing.
+// Total wealth = the balances of the accounts you include, in €.
+// An account's balance is the one you typed; if you left it empty, it adds up the pots in it.
 export function wealth(s, today = new Date(), pb = potBalances(s, today)) {
-  const inc = (o) => o?.include !== false;
-  const items = [...s.commitments, ...s.pots];
-  const partsOf = (bankId) => {
-    const p = items.filter((i) => i.bankId === bankId).map((i) => ({ id: i.id, name: i.name, icon: i.icon, bal: pb[i.id] || 0, include: inc(i) }));
-    if (s.savings.bankId === bankId) p.push({ id: 'savings', name: 'Savings', icon: 'coins', bal: pb.savings || 0, include: inc(s.savings) });
-    return p.filter((x) => Math.abs(x.bal) > 0.004 || x.id === 'savings');
-  };
   const rows = []; let total = 0, excluded = 0;
-  const active = s.banks.filter((b) => !b.archived);
-  for (const b of active) {
-    const parts = partsOf(b.id); const itemsSum = parts.reduce((t, p) => t + p.bal, 0);
-    const manual = b.balance !== null && b.balance !== undefined && b.balance !== '';
-    const eurManual = manual ? toEUR(s, Number(b.balance), b.currency) : null;
-    if (manual && eurManual === null) { rows.push({ bank: b, eur: null, counted: 0, included: inc(b), unassigned: 0, parts, noRate: true }); continue; }
-    const actual = manual ? eurManual : itemsSum; const unassigned = manual ? eurManual - itemsSum : 0;
-    const counted = inc(b) ? unassigned + parts.filter((p) => p.include).reduce((t, p) => t + p.bal, 0) : 0;
-    total += counted; excluded += actual - counted;
-    rows.push({ bank: b, eur: round2(actual), counted: round2(counted), included: inc(b), unassigned: round2(unassigned), parts });
-  }
-  const homeless = items.filter((i) => !active.some((b) => b.id === i.bankId)).map((i) => ({ id: i.id, name: i.name, icon: i.icon, bal: pb[i.id] || 0, include: inc(i) }));
-  if (!active.some((b) => b.id === s.savings.bankId)) homeless.push({ id: 'savings', name: 'Savings', icon: 'coins', bal: pb.savings || 0, include: inc(s.savings) });
-  const loose = homeless.filter((x) => Math.abs(x.bal) > 0.004);
-  if (loose.length) {
-    const counted = loose.filter((p) => p.include).reduce((t, p) => t + p.bal, 0); const actual = loose.reduce((t, p) => t + p.bal, 0);
-    total += counted; excluded += actual - counted;
-    rows.push({ bank: { id: null, name: 'No account', icon: 'wallet', currency: 'EUR' }, eur: round2(actual), counted: round2(counted), included: true, unassigned: 0, parts: loose });
+  for (const b of s.banks.filter((x) => !x.archived)) {
+    const typed = b.balance !== null && b.balance !== undefined && b.balance !== '';
+    const eur = toEUR(s, bankBalance(s, b, pb), typed ? b.currency : 'EUR');
+    const included = b.include !== false;
+    if (eur === null) { rows.push({ bank: b, eur: null, included, typed, noRate: true }); continue; }
+    if (included) total += eur; else excluded += eur;
+    rows.push({ bank: b, eur: round2(eur), included, typed });
   }
   return { total: round2(total), excluded: round2(excluded), rows };
 }
@@ -258,7 +237,6 @@ export function interestEstimate(balance, ratePct, payout, today) {
 export function summarize(s, key, today = new Date()) {
   const m = s.months[key];
   if (!m) return null;
-  const charged = s.pots.reduce((t, p) => t + deductionDates(p, today).filter((d) => d.startsWith(key)).length * (p.deduct?.amount || 0), 0);
   const c = computeMonth(s, key);
   const left = m.closed?.left || {};
   const leftOf = (id) => left[id]?.left || 0;
@@ -278,8 +256,7 @@ export function summarize(s, key, today = new Date()) {
   for (const p of [...investPots, ...savePots]) split.push({ label: p.name, amount: m.amounts[p.id] || 0, kept: true });
   split.push({ label: 'Savings', amount: c.savings + moved, kept: true });
   if (toShared) split.push({ label: 'Shared accounts', amount: toShared, kept: true });
-  if (charged) split.push({ label: 'Recurring charges', amount: charged, kept: false });
-  return { key, closed: !!m.closed, salary: c.salary, spent: commitSpent + funSpent + charged, funPlanned, funSpent, saved, invested, split };
+  return { key, closed: !!m.closed, salary: c.salary, spent: commitSpent + funSpent, funPlanned, funSpent, saved, invested, split };
 }
 export function sumSummaries(list) {
   const out = { salary: 0, spent: 0, funPlanned: 0, funSpent: 0, saved: 0, invested: 0, split: [] };

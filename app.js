@@ -1,5 +1,5 @@
-import * as L from './logic.js?v=3';
-import { createStore, isConfigured } from './store.js?v=3';
+import * as L from './logic.js?v=4';
+import { createStore, isConfigured } from './store.js?v=4';
 
 // ---------- icons ----------
 const P = {
@@ -128,10 +128,10 @@ const itemOf = (kind, id) => kind === 'savings' ? S.savings : (kind === 'pot' ? 
 function itemSub(it, kind) {
   const bits = [esc(bankName(it.bankId))];
   if (it.monthly) bits.push(`+${L.fmt(it.monthly)}/mo`);
-  if (it.deduct?.amount) bits.push(`−${L.fmt(it.deduct.amount, 'EUR', it.deduct.amount % 1 ? 2 : 0)} on the ${ord(it.deduct.day)}`);
+  if (it.deduct?.amount) bits.push(`−${L.fmt(it.deduct.amount)} on the ${ord(it.deduct.day)}`);
   if (kind === 'pot' && it.kind === 'spend') bits.push('<i>spending</i>');
   if (kind === 'commitment' && it.track) bits.push('<i>track leftover</i>');
-  return bits.join(' · ') + (it.include === false ? '<span class="tag">Not in wealth</span>' : '');
+  return bits.join(' · ');
 }
 
 function applyAccent() {
@@ -308,9 +308,9 @@ function potsView() {
   const card = (kind, p, id) => {
     const bal = pb[id] || 0; const goal = p.goal || 0; const monthly = p.monthly || 0;
     let left = kind === 'savings' ? 'Whatever is left of your salary, plus leftovers' : p.kind === 'invest' ? 'Total contributed' : p.kind === 'spend' ? 'Left to spend' : kind === 'commitment' ? 'Held until paid' : (goal ? `${Math.min(100, Math.round(bal / goal * 100))}% of ${L.fmt(goal)}` : 'No goal set');
-    const bits = []; if (monthly) bits.push(`+${L.fmt(monthly)}/mo`); if (p.deduct?.amount) bits.push(`−${L.fmt(p.deduct.amount, 'EUR', p.deduct.amount % 1 ? 2 : 0)} on the ${ord(p.deduct.day)}`);
+    const bits = []; if (monthly) bits.push(`+${L.fmt(monthly)}/mo`); if (p.deduct?.amount) bits.push(`−${L.fmt(p.deduct.amount)} on the ${ord(p.deduct.day)}`);
     if (goal && monthly > 0 && bal < goal && p.kind !== 'spend') { const n = Math.ceil((goal - bal) / monthly); bits.push(`goal in ~${n >= 24 ? Math.round(n / 12) + ' yrs' : n + ' mo'}`); }
-    return `<button class="card pad" data-act="openItem" data-kind="${kind}" data-id="${id}" data-back="pots" style="display:flex;flex-direction:column;gap:12px;width:100%;text-align:left"><div class="row" style="width:100%"><div class="ic ${kind === 'commitment' ? '' : 'acc'}">${ico(p.icon || 'coins', 19)}</div><div class="grow" style="min-width:0"><div class="t" style="font-weight:700">${esc(p.name || 'Savings')}${p.include === false ? '<span class="tag">Not in wealth</span>' : ''}</div><div class="s muted" style="font-size:12.5px">${esc(bankName(p.bankId))}</div></div><div class="num ${bal < 0 ? 'neg' : ''}" style="font-size:18px;font-weight:800">${L.fmt(bal)}</div></div>
+    return `<button class="card pad" data-act="openItem" data-kind="${kind}" data-id="${id}" data-back="pots" style="display:flex;flex-direction:column;gap:12px;width:100%;text-align:left"><div class="row" style="width:100%"><div class="ic ${kind === 'commitment' ? '' : 'acc'}">${ico(p.icon || 'coins', 19)}</div><div class="grow" style="min-width:0"><div class="t" style="font-weight:700">${esc(p.name || 'Savings')}</div><div class="s muted" style="font-size:12.5px">${esc(bankName(p.bankId))}</div></div><div class="num ${bal < 0 ? 'neg' : ''}" style="font-size:18px;font-weight:800">${L.fmt(bal)}</div></div>
     ${goal && p.kind === 'save' ? `<div class="bar" style="width:100%"><i style="width:${Math.max(0, Math.min(100, bal / goal * 100))}%"></i></div>` : ''}<div class="between muted" style="font-size:12.5px;width:100%;gap:10px"><span class="num">${left}</span><span class="num" style="font-weight:600;color:var(--soft);text-align:right">${bits.join(' · ')}</span></div></button>`;
   };
   const inPots = S.pots.reduce((a, p) => a + (pb[p.id] || 0), 0) + (pb.savings || 0);
@@ -325,7 +325,6 @@ function potsView() {
     for (const [id, e] of Object.entries(m.closed.left || {})) if (e.dest && e.dest !== 'keep' && e.left) hist.push({ date: m.closed.at, label: potName(e.dest), sub: `${S.commitments.find((c) => c.id === id)?.name || S.pots.find((p) => p.id === id)?.name || 'Budget'} leftover · ${L.monthLabel(k, true)}`, amount: e.left });
     for (const x of m.closed.extras || []) hist.push({ date: m.closed.at, label: potName(x.dest), sub: x.label, amount: x.amount });
   }
-  for (const it of [...S.pots, ...S.commitments]) for (const d of L.deductionDates(it, t).slice(-3)) hist.push({ date: d, label: it.name, sub: 'Recurring charge', amount: -it.deduct.amount });
   hist.sort((a, b) => (a.date < b.date ? 1 : -1));
   return `<main class="screen"><div><div class="eyebrow">Running balances</div><h1 style="margin-top:4px">Pots</h1></div>
   <div class="card pad"><div class="eyebrow">In your pots</div><div class="num" style="font-size:36px;font-weight:800;letter-spacing:-1px;margin-top:2px">${L.fmt(inPots)}</div><div class="sub">All pots and savings · tap one to edit</div>
@@ -334,7 +333,7 @@ function potsView() {
   ${held.length ? `<div><h2 style="margin:6px 0 10px">Commitments with money in them</h2><div style="display:flex;flex-direction:column;gap:12px">${held.map((c) => card('commitment', c, c.id)).join('')}</div></div>` : ''}
   ${togetherSection()}
   ${sep ? `<div><h2 style="margin:6px 0 10px">Not counted in wealth</h2>${sep}</div>` : ''}
-  <div><h2 style="margin:6px 0 10px">Recent moves</h2><div class="card list">${hist.slice(0, 8).map((h) => `<div class="li"><div class="grow"><div class="t" style="font-size:14.5px">${esc(h.label)}</div><div class="s">${esc(h.sub)} · ${esc(h.date)}</div></div><div class="num ${h.amount < 0 ? 'neg' : 'pos'} t">${L.fmtSigned(h.amount, 'EUR', h.amount % 1 ? 2 : 0)}</div></div>`).join('') || '<div class="li muted">Nothing yet.</div>'}</div></div>
+  <div><h2 style="margin:6px 0 10px">Recent moves</h2><div class="card list">${hist.slice(0, 8).map((h) => `<div class="li"><div class="grow"><div class="t" style="font-size:14.5px">${esc(h.label)}</div><div class="s">${esc(h.sub)} · ${esc(h.date)}</div></div><div class="num ${h.amount < 0 ? 'neg' : 'pos'} t">${L.fmtSigned(h.amount)}</div></div>`).join('') || '<div class="li muted">Nothing yet.</div>'}</div></div>
   </main>${navBar()}`;
 }
 
@@ -347,7 +346,7 @@ function overviewView() {
     return `<div class="card pad"><h2 style="font-size:15px;margin-bottom:4px">Where the money went</h2>${sum.split.filter((r) => Math.abs(r.amount) > 0.004).map((r) => `<div style="padding-top:10px"><div class="between" style="font-size:13.5px"><span style="font-weight:600">${esc(r.label)}</span><span class="num" style="font-weight:700">${L.fmt(r.amount)}</span></div><div class="bar" style="height:6px;margin-top:6px;background:#24272E"><i style="width:${Math.max(2, Math.round(Math.abs(r.amount) / maxS * 100))}%;background:${r.kept ? 'var(--accent)' : '#6B717D'}"></i></div></div>`).join('')}
     <div class="row muted" style="gap:16px;margin-top:14px;font-size:12px"><span class="row" style="gap:6px"><span class="dot" style="background:#6B717D"></span>Spent</span><span class="row" style="gap:6px"><span class="dot" style="background:var(--accent)"></span>Kept</span></div></div>`; };
   const hero = `<div class="card pad"><div class="eyebrow">Total wealth</div><div class="num" style="font-size:38px;font-weight:800;letter-spacing:-1px;margin-top:2px">${L.fmt(w.total)}</div>
-    <div class="sub">${w.rows.filter((r) => r.included && r.counted).length} account${w.rows.filter((r) => r.included && r.counted).length === 1 ? '' : 's'} counted${w.excluded > 0.5 ? ` · ${L.fmt(w.excluded)} not counted` : ''}${w.rows.some((r) => r.noRate) ? ' · an account needs an exchange rate' : ''}</div></div>`;
+    <div class="sub">Sum of ${w.rows.filter((r) => r.included).length} account${w.rows.filter((r) => r.included).length === 1 ? '' : 's'}${w.excluded > 0.004 ? ` · ${L.fmt(w.excluded)} not counted` : ''}${w.rows.some((r) => r.noRate) ? ' · an account needs an exchange rate' : ''}</div></div>`;
   let body = '';
   if (view === 'month') {
     const m = S.months[act]; const pk = L.paydayKeys(S, t); const np = L.nextPayday(t, S.settings.salaryDay);
@@ -358,7 +357,7 @@ function overviewView() {
       for (let i = 0; i < 2; i++) { const base = new Date(t.getFullYear(), t.getMonth() + i, 1); const k = L.monthKeyOf(base); const day = new Date(base.getFullYear(), base.getMonth(), Math.min(d.day, L.daysInMonth(k)));
         if (day > t && day <= np && L.isoDate(day) >= d.since) upcoming.push({ it, day }); } }
     upcoming.sort((a, b) => a.day - b.day);
-    const up = upcoming.length ? `<div><h2 style="margin-bottom:10px">Coming up before payday</h2><div class="card list">${upcoming.map(({ it, day }) => `<div class="li"><div class="ic">${ico(it.icon, 18)}</div><div class="grow"><div class="t" style="font-size:14.5px">${esc(it.name)}</div><div class="s">${day.getDate()} ${L.monthLabel(L.monthKeyOf(day), true)} · from ${esc(bankName(it.bankId))}</div></div><div class="num neg t">−${L.fmt(it.deduct.amount, 'EUR', it.deduct.amount % 1 ? 2 : 0)}</div></div>`).join('')}</div></div>` : '';
+    const up = upcoming.length ? `<div><h2 style="margin-bottom:10px">Coming up before payday</h2><div class="card list">${upcoming.map(({ it, day }) => `<div class="li"><div class="ic">${ico(it.icon, 18)}</div><div class="grow"><div class="t" style="font-size:14.5px">${esc(it.name)}</div><div class="s">${day.getDate()} ${L.monthLabel(L.monthKeyOf(day), true)} · from ${esc(bankName(it.bankId))}</div></div><div class="num neg t">−${L.fmt(it.deduct.amount)}</div></div>`).join('')}</div></div>` : '';
     if (!m) body = `${pay}<div class="card pad" style="display:flex;flex-direction:column;gap:12px"><h2>No plan for ${L.monthLabel(act)} yet</h2><div class="muted" style="font-size:14px">It's pre-filled from your monthly amounts. Check it and confirm.</div><button class="btn primary" data-act="openPlan" data-key="${act}">Plan ${L.monthLabel(act)}</button></div>${up}`;
     else {
       const c = L.computeMonth(S, act); const sm = L.summarize(S, act, t); const sal = c.salary || 1; const wd = (v) => Math.max(0, Math.min(100, v / sal * 100));
@@ -373,7 +372,7 @@ function overviewView() {
   } else {
     const keys = Object.keys(S.months).filter((k) => k <= act).sort();
     const sum = L.sumSummaries(keys.map((k) => L.summarize(S, k, t)));
-    const accts = `<div><h2 style="margin-bottom:10px">By account</h2><div class="card list">${w.rows.map((r) => `<button class="li" ${r.bank.id ? `data-act="openBank" data-id="${r.bank.id}"` : 'data-act="go" data-r="manage"'}><div class="ic ${r.included ? 'acc' : ''}">${ico(r.bank.icon || 'bank', 18)}</div><div class="grow" style="min-width:0"><div class="t" style="font-size:15px">${esc(r.bank.name)}${r.included ? '' : '<span class="tag">Not counted</span>'}</div><div class="s">${r.noRate ? 'Needs an exchange rate' : r.bank.currency && r.bank.currency !== 'EUR' ? L.fmt(r.bank.balance || 0, r.bank.currency, 0) : (r.parts.length ? r.parts.map((p) => esc(p.name)).join(', ') : 'No pots')}${r.included && Math.abs((r.eur || 0) - r.counted) > 0.5 ? ` · ${L.fmt(r.counted)} counted` : ''}</div></div><div class="num t" style="white-space:nowrap;${r.included ? '' : 'color:var(--muted)'}">${r.eur === null ? '–' : (r.bank.currency && r.bank.currency !== 'EUR' ? '≈ ' : '') + L.fmt(r.eur)}</div></button>`).join('') || '<div class="li muted">Add your accounts under Manage.</div>'}</div></div>`;
+    const accts = `<div><h2 style="margin-bottom:10px">By account</h2><div class="card list">${w.rows.map((r) => `<button class="li" data-act="openBank" data-id="${r.bank.id}"><div class="ic ${r.included ? 'acc' : ''}">${ico(r.bank.icon || 'bank', 18)}</div><div class="grow" style="min-width:0"><div class="t" style="font-size:15px">${esc(r.bank.name)}${r.included ? '' : '<span class="tag">Not counted</span>'}</div><div class="s">${r.noRate ? 'Needs an exchange rate' : r.bank.currency !== 'EUR' && r.typed ? L.fmt(r.bank.balance || 0, r.bank.currency) : r.typed ? 'Balance you typed' : 'No balance typed · adds up its pots'}</div></div><div class="num t" style="white-space:nowrap;${r.included ? '' : 'color:var(--muted)'}">${r.eur === null ? '–' : (r.bank.currency !== 'EUR' && r.typed ? '≈ ' : '') + L.fmt(r.eur)}</div></button>`).join('') || '<div class="li muted">Add your accounts under Manage.</div>'}</div></div>`;
     const end = act; const bars = Array.from({ length: 12 }, (_, i) => { const k = L.addMonths(end, i - 11); const sm = S.months[k] ? L.summarize(S, k, t) : null; return { k, v: sm ? sm.saved + sm.invested : 0, has: !!sm, cur: k === act, m: L.monthLabel(k, true)[0] }; });
     const maxB = Math.max(1, ...bars.map((b) => b.v));
     const kept = sum.salary ? Math.round((sum.saved + sum.invested) / sum.salary * 100) : 0;
@@ -448,13 +447,13 @@ function itemView() {
     <div class="sub" style="margin:-6px 0 0;font-size:12px">Pre-filled in each month's plan. You confirm it, and can change it for a single month.</div>`}
   </div>
   ${sav ? '' : `<div class="card pad" style="display:flex;flex-direction:column;gap:12px">
-    <label class="row between" style="min-height:40px"><span><span class="t" style="display:block;font-size:15px;font-weight:700">Recurring charge</span><span class="muted" style="font-size:12.5px">Leaves this ${pot ? 'pot' : 'commitment'} on the same day each month, e.g. Netflix on the 10th</span></span><input type="checkbox" name="hasDeduct" ${d.amount ? 'checked' : ''}></label>
+    <label class="row between" style="min-height:40px"><span><span class="t" style="display:block;font-size:15px;font-weight:700">Recurring charge</span><span class="muted" style="font-size:12.5px">A reminder, e.g. Netflix on the 10th. Shows under "Coming up" on Overview; it doesn't change any balance.</span></span><input type="checkbox" name="hasDeduct" ${d.amount ? 'checked' : ''}></label>
     <div class="grid2" id="deductBox" style="${d.amount ? '' : 'display:none'}"><label class="field">Amount<span class="input hl"><span>€</span><input class="num" name="dAmount" inputmode="decimal" value="${d.amount ?? (it.monthly || '')}" placeholder="0"></span></label>
       <label class="field">Day of month<span class="input"><input class="num" name="dDay" type="number" min="1" max="31" value="${d.day ?? 1}"></span></label></div></div>`}
   ${pot && it.kind !== 'spend' ? `<label class="field">Goal <i style="font-weight:500">(optional)</i><span class="input"><span>€</span><input class="num" name="goal" inputmode="decimal" value="${it.goal ?? ''}"></span></label>` : ''}
-  <div class="card list">
-    ${kind === 'commitment' ? `<label class="li" style="min-height:60px"><span class="grow"><span class="t" style="display:block">Track leftover at month-end</span><span class="s" style="display:block">Like rent + groceries, where you log what is left</span></span><input type="checkbox" name="track" ${it.track ? 'checked' : ''}></label>` : ''}
-    <label class="li" style="min-height:60px"><span class="grow"><span class="t" style="display:block">Count in total wealth</span><span class="s" style="display:block">Switch off for money that isn't really yours to count</span></span><input type="checkbox" name="include" ${it.include !== false ? 'checked' : ''}></label></div>
+
+    ${kind === 'commitment' ? `<div class="card list"><label class="li" style="min-height:60px"><span class="grow"><span class="t" style="display:block">Track leftover at month-end</span><span class="s" style="display:block">Like rent + groceries, where you log what is left</span></span><input type="checkbox" name="track" ${it.track ? 'checked' : ''}></label></div>` : ''}
+
   ${isNew || sav ? '' : `<button type="button" class="btn danger" data-act="removeItem" data-kind="${kind}" data-id="${id}">Remove ${pot ? 'pot' : 'commitment'}</button>`}
   </form></main>`;
 }
@@ -687,29 +686,19 @@ function submit(form) {
       if (sav) it = s.savings;
       else if (isNew) { it = { id: newId, opening: 0, goal: null, deduct: null }; (k === 'pot' ? s.pots : s.commitments).push(it); }
       else it = (k === 'pot' ? s.pots : s.commitments).find((x) => x.id === id);
-      it.bankId = f.get('bankId') || null; it.include = f.get('include') === 'on';
+      it.bankId = f.get('bankId') || null;
       if (!sav) {
         Object.assign(it, { name, icon: f.get('icon') || it.icon || 'coins', monthly: num('monthly') });
         if (k === 'pot') { it.kind = f.get('kind') || 'save'; it.goal = it.kind === 'spend' ? null : num('goal'); } else it.track = f.get('track') === 'on';
-        // recurring charge: when it changes, past charges are folded into the starting balance so history stays put
         const want = f.get('hasDeduct') === 'on' ? { amount: Math.abs(num('dAmount') || 0), day: Math.max(1, Math.min(31, parseInt(f.get('dDay'), 10) || 1)) } : null;
-        const had = it.deduct && it.deduct.amount > 0 ? it.deduct : null;
-        const same = had && want && had.amount === want.amount && had.day === want.day;
-        if (!same) {
-          if (had) { it.opening = (it.opening || 0) - L.deductionDates(it, today()).length * had.amount; }
-          it.deduct = want && want.amount ? { ...want, since: isNew ? t : (had ? tomorrow : t) } : null;
-        }
+        it.deduct = want && want.amount ? { ...want, since: it.deduct?.since || t } : null;
       }
       // balance: new items start with it; existing ones get a correction if it was changed
       const typed = num('balance');
-      if (isNew) it.opening = (it.opening || 0) + (typed || 0) + (it.deduct ? 0 : 0);
+      if (isNew) it.opening = (it.opening || 0) + (typed || 0);
       else if (typed !== null) {
         const before = L.potBalances(s, today())[sav ? 'savings' : id] || 0; const diff = L.round2(typed - before);
         if (Math.abs(diff) >= 0.005) s.moves.push({ id: L.uid(), date: t, potId: sav ? 'savings' : id, amount: diff, note: 'Balance corrected' });
-      }
-      if (isNew && it.deduct && it.deduct.since === t) {
-        // a charge due today counts straight away; keep the typed balance as "right now"
-        it.opening += L.deductionDates(it, today()).length * it.deduct.amount;
       }
     });
     void pbNow;
