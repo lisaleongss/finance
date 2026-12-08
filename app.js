@@ -1,5 +1,5 @@
-import * as L from './logic.js?v=2';
-import { createStore, isConfigured } from './store.js?v=2';
+import * as L from './logic.js?v=3';
+import { createStore, isConfigured } from './store.js?v=3';
 
 // ---------- icons ----------
 const P = {
@@ -48,7 +48,7 @@ const today = () => new Date();
 let S;            // undefined = loading, null = signed in but no data yet, object = data
 let user = null;
 let store = null;
-const ui = { inviteCode: '', hhError: '', route: 'month', monthKey: null, period: 'year', modal: null, planKey: null, draft: null, closeKey: null, closeDraft: null, bankId: null, authMode: 'in', authError: '', toastMsg: '', booted: false };
+const ui = { period: 'month', inviteCode: '', hhError: '', mtab: 'pots', item: null, itemBack: 'manage', bankBack: 'manage', route: 'overview', monthKey: null, modal: null, planKey: null, draft: null, closeKey: null, closeDraft: null, bankId: null, authMode: 'in', authError: '', toastMsg: '', booted: false };
 
 function normalize(s) {
   const e = L.emptyState();
@@ -56,6 +56,15 @@ function normalize(s) {
   for (const k of ['banks', 'commitments', 'pots', 'moves']) s[k] = s[k] || [];
   s.savings = { ...e.savings, ...(s.savings || {}) };
   s.months = s.months || {}; s.fx = s.fx || {}; s.householdId = s.householdId || null;
+  // v3: every pot/commitment has a default monthly amount, an optional recurring charge and a wealth switch
+  const lastKey = Object.keys(s.months).sort().pop(); const last = lastKey ? s.months[lastKey].amounts || {} : {};
+  for (const it of [...s.commitments, ...s.pots]) {
+    if (it.include === undefined) it.include = true;
+    if (it.deduct === undefined) it.deduct = null;
+    if (it.monthly === undefined) it.monthly = last[it.id] ?? null;
+  }
+  if (s.savings.include === undefined) s.savings.include = true;
+  for (const b of s.banks) if (b.include === undefined) b.include = !b.separate;
   return s;
 }
 // ---------- household (shared accounts with a partner) ----------
@@ -70,15 +79,31 @@ function connectHousehold() {
   const want = S?.householdId || null;
   if (want === hh.id) return;
   if (hh.off) { hh.off(); hh.off = null; }
-  Object.assign(hh, { id: want, data: null, shared: { accounts: [], entries: [] }, members: {}, err: '', lastPub: '' });
+  Object.assign(hh, { loaded: false, id: want, data: null, shared: { accounts: [], entries: [] }, members: {}, err: '', lastPub: '' });
   if (!want || !store) return;
   hh.off = store.household.subscribe(want, {
-    onHousehold: (d) => { hh.data = d; publishContrib(); render(); },
-    onShared: (d) => { hh.shared = { accounts: d.accounts || [], entries: d.entries || [] }; render(); },
+    onHousehold: (d) => { hh.data = d; publishContrib(); render(); syncSharedBanks(); },
+    onShared: (d) => { hh.shared = { accounts: d.accounts || [], entries: d.entries || [] }; hh.loaded = true; render(); syncSharedBanks(); },
     onMembers: (m) => { hh.members = m; render(); },
     onGone: () => { if (S?.householdId === want) { S.householdId = null; store.save(S); } connectHousehold(); render(); },
     onError: (e) => { hh.err = e?.message || 'Could not reach the shared accounts.'; render(); }
   });
+}
+// Banks ticked "Shared with partner" become shared accounts for the household (matched by name, else created).
+function syncSharedBanks() {
+  if (!S?.householdId || !hh.data || !hh.loaded) return;
+  hh.pending ||= new Set(); for (const a of sharedAccounts()) hh.pending.delete(a.id);
+  const todo = S.banks.filter((b) => b.shared && !b.archived && !(b.sharedAccountId && (shAcc(b.sharedAccountId) || hh.pending.has(b.sharedAccountId))));
+  if (!todo.length) return;
+  const links = {}; const fresh = [];
+  for (const b of todo) {
+    const match = sharedAccounts().find((a) => a.name.trim().toLowerCase() === b.name.trim().toLowerCase()) || fresh.find((a) => a.name.trim().toLowerCase() === b.name.trim().toLowerCase());
+    if (match) { links[b.id] = match.id; continue; }
+    const spend = S.commitments.some((c) => c.bankId === b.id && c.track) || S.pots.some((p) => p.bankId === b.id && p.kind === 'spend');
+    const a = { id: L.uid(), name: b.name, icon: b.icon || 'users', type: spend ? 'spend' : 'save', opening: 0 }; fresh.push(a); hh.pending.add(a.id); links[b.id] = a.id;
+  }
+  if (fresh.length) saveShared((x) => { for (const a of fresh) if (!x.accounts.some((y) => y.id === a.id)) x.accounts.push(a); });
+  mutate((s) => { for (const b of s.banks) if (links[b.id]) b.sharedAccountId = links[b.id]; });
 }
 function publishContrib() {
   if (!S?.householdId || !store || !hh.data) return;
@@ -97,6 +122,17 @@ const bankOf = (id) => S.banks.find((b) => b.id === id);
 const bankName = (id) => bankOf(id)?.name || 'No bank';
 const potName = (id) => id === 'savings' ? 'Savings' : String(id).startsWith('sh:') ? (shAcc(id.slice(3))?.name || 'Shared account') : (S.pots.find((p) => p.id === id)?.name || 'Unknown');
 const activeBanks = () => S.banks.filter((b) => !b.archived);
+const ord = (n) => n + (n % 10 === 1 && n !== 11 ? 'st' : n % 10 === 2 && n !== 12 ? 'nd' : n % 10 === 3 && n !== 13 ? 'rd' : 'th');
+const balances = () => L.potBalances(S, today());
+const itemOf = (kind, id) => kind === 'savings' ? S.savings : (kind === 'pot' ? S.pots : S.commitments).find((x) => x.id === id);
+function itemSub(it, kind) {
+  const bits = [esc(bankName(it.bankId))];
+  if (it.monthly) bits.push(`+${L.fmt(it.monthly)}/mo`);
+  if (it.deduct?.amount) bits.push(`−${L.fmt(it.deduct.amount, 'EUR', it.deduct.amount % 1 ? 2 : 0)} on the ${ord(it.deduct.day)}`);
+  if (kind === 'pot' && it.kind === 'spend') bits.push('<i>spending</i>');
+  if (kind === 'commitment' && it.track) bits.push('<i>track leftover</i>');
+  return bits.join(' · ') + (it.include === false ? '<span class="tag">Not in wealth</span>' : '');
+}
 
 function applyAccent() {
   const a = S?.settings?.accent || localStorage.getItem('finapp-accent') || L.DEFAULT_ACCENT;
@@ -133,7 +169,7 @@ function onboardView() {
   </main>`;
 }
 
-const navBar = () => `<nav class="nav" aria-label="Main"><div>${[['month', 'Month', 'calendar'], ['pots', 'Pots', 'potsnav'], ['overview', 'Overview', 'chart'], ['settings', 'Settings', 'sliders']].map(([r, t, i]) => `<button data-act="go" data-r="${r}" ${ui.route === r ? 'aria-current="page"' : ''}>${ico(i, 22, 1.9)}${t}</button>`).join('')}</div></nav>`;
+const navBar = () => `<nav class="nav" aria-label="Main"><div>${[['overview', 'Overview', 'chart'], ['month', 'Month', 'calendar'], ['pots', 'Pots', 'potsnav'], ['manage', 'Manage', 'pencil'], ['settings', 'Settings', 'sliders']].map(([r, t, i]) => `<button data-act="go" data-r="${r}" ${ui.route === r ? 'aria-current="page"' : ''}>${ico(i, 22, 1.9)}${t}</button>`).join('')}</div></nav>`;
 
 function itemRow(icon, name, sub, amount, accent, extra = '') {
   return `<div class="li"><div class="ic ${accent ? 'acc' : ''}">${ico(icon, 19)}</div><div class="grow"><div class="t">${esc(name)}</div><div class="s">${sub}</div></div><div class="num t">${amount}</div>${extra}</div>`;
@@ -168,21 +204,21 @@ function planRow(item, isPot) {
   return `<div class="li" style="padding:10px 12px 10px 14px"><div class="ic ${isPot ? 'acc' : ''}" style="width:34px;height:34px">${ico(item.icon, 17)}</div>
   <div class="grow"><div class="t" style="font-size:14.5px">${esc(item.name)}</div><div class="s" style="font-size:12px">${esc(bankName(item.bankId))}</div></div>
   <label class="input right hl" style="width:108px;height:44px;border-color:#2A2D35"><span aria-hidden="true">€</span><input class="num" inputmode="decimal" data-live="plan-amt" data-id="${item.id}" value="${v || ''}" placeholder="0" aria-label="${esc(item.name)} amount"></label>
-  <button class="iconbtn" style="width:36px;height:36px;border-radius:10px" aria-label="Edit ${esc(item.name)}" data-act="openModal" data-type="item" data-kind="${isPot ? 'pot' : 'commitment'}" data-id="${item.id}">${ico('pencil', 15)}</button></div>`;
+  <button class="iconbtn" style="width:36px;height:36px;border-radius:10px" aria-label="Edit ${esc(item.name)}" data-act="openItem" data-kind="${isPot ? 'pot' : 'commitment'}" data-id="${item.id}" data-back="plan">${ico('pencil', 15)}</button></div>`;
 }
 function planView() {
   const key = ui.planKey; const d = ui.draft; const c = L.computeMonth(S, key, d.amounts, d.salary);
   const fromClose = ui.closeKey && S.months[ui.closeKey]?.closed;
   return `<main class="screen noNav">
   <div class="row between" style="align-items:center"><button class="iconbtn" aria-label="Back" data-act="${fromClose ? 'go' : 'go'}" data-r="month">${ico('chevL')}</button><div style="font-size:15px;font-weight:700">${fromClose ? 'Payday · 2 of 2' : 'Plan month'}</div><div style="width:44px"></div></div>
-  <div><h1>Plan ${L.monthLabel(key)}</h1><div class="sub">${S.months[key] ? 'Your saved plan. Change anything.' : 'Copied from last month. Change what is different.'}</div></div>
+  <div><h1>Plan ${L.monthLabel(key)}</h1><div class="sub">${S.months[key] ? 'Your saved plan. Change anything.' : 'Filled in from your monthly amounts. Change what is different this month.'}</div></div>
   <label class="card pad" style="display:block;border-color:var(--accent-line)"><span class="eyebrow" style="font-weight:600">Salary received · ${S.settings.salaryDay} ${L.monthLabel(L.addMonths(key, -1), true)}</span>
     <span class="row" style="gap:2px;margin-top:4px;font-size:34px;font-weight:800;letter-spacing:-1px">€<input class="num" data-live="plan-salary" inputmode="decimal" value="${d.salary || ''}" placeholder="0" aria-label="Salary" style="width:100%;background:transparent;border:0;font-size:34px;font-weight:800;letter-spacing:-1px;padding:0"></span></label>
   <div><div class="between" style="margin-bottom:10px"><h2>Commitments</h2><span class="num muted" id="p-commit" style="font-size:14px;font-weight:600">${L.fmt(c.commitTotal)}</span></div>
-    <div class="card list">${S.commitments.map((x) => planRow(x, false)).join('')}<button class="li muted" style="justify-content:center;border-top:1px dashed #33373F;min-height:46px;font-weight:600;font-size:13.5px" data-act="openModal" data-type="item" data-kind="commitment" data-id="new">${ico('plus', 15, 2.2)}Add commitment</button></div></div>
+    <div class="card list">${S.commitments.map((x) => planRow(x, false)).join('')}<button class="li muted" style="justify-content:center;border-top:1px dashed #33373F;min-height:46px;font-weight:600;font-size:13.5px" data-act="openItem" data-kind="commitment" data-id="new" data-back="plan">${ico('plus', 15, 2.2)}Add commitment</button></div></div>
   <div class="row between card pad" style="background:#1A1C22;padding:14px 16px"><span style="font-size:14px;font-weight:600;color:var(--soft)">Left after commitments</span><span class="num" id="p-after" style="font-size:17px;font-weight:800">${L.fmt(c.afterCommit)}</span></div>
   <div><div class="between" style="margin-bottom:10px"><h2>Pots</h2><span class="num muted" id="p-pots" style="font-size:14px;font-weight:600">${L.fmt(c.potTotal)}</span></div>
-    <div class="card list">${S.pots.map((x) => planRow(x, true)).join('')}<button class="li muted" style="justify-content:center;border-top:1px dashed #33373F;min-height:46px;font-weight:600;font-size:13.5px" data-act="openModal" data-type="item" data-kind="pot" data-id="new">${ico('plus', 15, 2.2)}Add pot</button></div></div>
+    <div class="card list">${S.pots.map((x) => planRow(x, true)).join('')}<button class="li muted" style="justify-content:center;border-top:1px dashed #33373F;min-height:46px;font-weight:600;font-size:13.5px" data-act="openItem" data-kind="pot" data-id="new" data-back="plan">${ico('plus', 15, 2.2)}Add pot</button></div></div>
   <div class="card pad" style="background:var(--accent-soft);border-color:var(--accent-line)"><div class="row between" style="align-items:center"><div><div style="font-size:13px;font-weight:600;color:var(--soft)">Goes to savings</div><div class="sub tilt" style="margin-top:2px">${esc(bankName(S.savings.bankId))}</div></div><div class="num ${c.over ? 'neg' : 'pos'}" id="p-sav" style="font-size:30px;font-weight:800;letter-spacing:-.5px">${L.fmt(c.savings)}</div></div>
     <div class="warn ${c.over ? '' : 'hide'}" id="p-warn" style="margin-top:10px">Your pots add up to more than what is left. Lower one of them.</div></div>
   <button class="btn primary" data-act="planConfirm">${ico('check', 18, 2.4)}Confirm ${L.monthLabel(key)} plan</button></main>`;
@@ -221,7 +257,14 @@ function closeView() {
 }
 
 function togetherSection() {
-  if (!S.householdId) return '';
+  if (!S.householdId) {
+    const mine = S.banks.filter((b) => b.shared && !b.archived); if (!mine.length) return '';
+    const pb = balances();
+    return `<div><h2 style="margin:6px 0 10px">Together</h2><div style="display:flex;flex-direction:column;gap:12px">${mine.map((b) => { const its = [...S.commitments, ...S.pots].filter((i) => i.bankId === b.id);
+      return `<button class="card pad" data-act="openBank" data-id="${b.id}" style="display:flex;flex-direction:column;gap:10px;text-align:left;width:100%"><div class="row" style="width:100%"><div class="ic acc">${ico(b.icon, 19)}</div><div class="grow"><div class="t" style="font-weight:700">${esc(b.name)}</div><div class="s muted" style="font-size:12.5px">Shared account</div></div><div class="num" style="font-size:18px;font-weight:800">${L.fmt(L.toEUR(S, L.bankBalance(S, b, pb), b.currency) || 0)}</div></div>
+      ${its.length ? `<div style="display:flex;flex-direction:column;gap:6px;width:100%">${its.map((i) => `<div class="between" style="font-size:13.5px"><span class="muted">${esc(i.name)}</span><span class="num" style="font-weight:600">${i.monthly ? '+' + L.fmt(i.monthly) + '/mo' : ''}</span></div>`).join('')}</div>` : ''}</button>`; }).join('')}
+      <div class="card pad muted" style="font-size:13px;line-height:1.5">To see what each of you pays in, connect with your partner in Settings → Household.</div></div></div>`;
+  }
   const accs = sharedAccounts(); const key = ui.monthKey || L.activeMonth(today(), S.settings.salaryDay);
   const me = myUid(); const members = hh.members || {};
   const people = Object.keys(hh.data?.names || {}); if (me && !people.includes(me)) people.unshift(me);
@@ -261,74 +304,96 @@ function householdCard() {
 }
 
 function potsView() {
-  const pb = L.potBalances(S); const latest = Object.keys(S.months).sort().pop(); const lm = latest ? S.months[latest] : null;
-  const total = Object.values(pb).reduce((a, b) => a + b, 0);
-  const card = (p) => {
-    const bal = pb[p.id] || 0; const monthly = lm?.amounts[p.id] || 0; const goal = p.goal || 0;
-    let left = p.kind === 'invest' ? 'Total contributed' : (goal ? `${Math.min(100, Math.round(bal / goal * 100))}% of ${L.fmt(goal)}` : 'No goal set'); let right = monthly ? `+${L.fmt(monthly)}/mo` : '';
-    if (goal && monthly > 0 && bal < goal) { const n = Math.ceil((goal - bal) / monthly); right += ` · goal in ~${n >= 24 ? Math.round(n / 12) + ' yrs' : n + ' mo'}`; }
-    return `<div class="card pad" style="display:flex;flex-direction:column;gap:12px"><div class="row"><div class="ic acc">${ico(p.icon, 19)}</div><div class="grow"><div class="t" style="font-weight:700">${esc(p.name)}</div><div class="s muted" style="font-size:12.5px">${esc(bankName(p.bankId))}</div></div><div class="num" style="font-size:18px;font-weight:800">${L.fmt(bal)}</div></div>
-    ${goal && p.kind !== 'invest' ? `<div class="bar"><i style="width:${Math.max(0, Math.min(100, bal / goal * 100))}%"></i></div>` : ''}<div class="between muted" style="font-size:12.5px"><span class="num">${left}</span><span class="num" style="font-weight:600;color:var(--soft)">${right}</span></div></div>`;
+  const pb = balances(); const t = today();
+  const card = (kind, p, id) => {
+    const bal = pb[id] || 0; const goal = p.goal || 0; const monthly = p.monthly || 0;
+    let left = kind === 'savings' ? 'Whatever is left of your salary, plus leftovers' : p.kind === 'invest' ? 'Total contributed' : p.kind === 'spend' ? 'Left to spend' : kind === 'commitment' ? 'Held until paid' : (goal ? `${Math.min(100, Math.round(bal / goal * 100))}% of ${L.fmt(goal)}` : 'No goal set');
+    const bits = []; if (monthly) bits.push(`+${L.fmt(monthly)}/mo`); if (p.deduct?.amount) bits.push(`−${L.fmt(p.deduct.amount, 'EUR', p.deduct.amount % 1 ? 2 : 0)} on the ${ord(p.deduct.day)}`);
+    if (goal && monthly > 0 && bal < goal && p.kind !== 'spend') { const n = Math.ceil((goal - bal) / monthly); bits.push(`goal in ~${n >= 24 ? Math.round(n / 12) + ' yrs' : n + ' mo'}`); }
+    return `<button class="card pad" data-act="openItem" data-kind="${kind}" data-id="${id}" data-back="pots" style="display:flex;flex-direction:column;gap:12px;width:100%;text-align:left"><div class="row" style="width:100%"><div class="ic ${kind === 'commitment' ? '' : 'acc'}">${ico(p.icon || 'coins', 19)}</div><div class="grow" style="min-width:0"><div class="t" style="font-weight:700">${esc(p.name || 'Savings')}${p.include === false ? '<span class="tag">Not in wealth</span>' : ''}</div><div class="s muted" style="font-size:12.5px">${esc(bankName(p.bankId))}</div></div><div class="num ${bal < 0 ? 'neg' : ''}" style="font-size:18px;font-weight:800">${L.fmt(bal)}</div></div>
+    ${goal && p.kind === 'save' ? `<div class="bar" style="width:100%"><i style="width:${Math.max(0, Math.min(100, bal / goal * 100))}%"></i></div>` : ''}<div class="between muted" style="font-size:12.5px;width:100%;gap:10px"><span class="num">${left}</span><span class="num" style="font-weight:600;color:var(--soft);text-align:right">${bits.join(' · ')}</span></div></button>`;
   };
-  const sav = `<div class="card pad" style="display:flex;flex-direction:column;gap:12px"><div class="row"><div class="ic acc">${ico('coins', 19)}</div><div class="grow"><div class="t" style="font-weight:700">Savings</div><div class="s muted" style="font-size:12.5px">${esc(bankName(S.savings.bankId))}</div></div><div class="num" style="font-size:18px;font-weight:800">${L.fmt(pb.savings || 0)}</div></div><div class="muted" style="font-size:12.5px">Leftovers plus whatever is left of your salary each month</div></div>`;
-  const sep = S.banks.filter((b) => b.separate && !b.archived).map((b) => {
+  const inPots = S.pots.reduce((a, p) => a + (pb[p.id] || 0), 0) + (pb.savings || 0);
+  const held = S.commitments.filter((c) => Math.abs(pb[c.id] || 0) > 0.004);
+  const sep = S.banks.filter((b) => b.include === false && !b.archived).map((b) => {
     const eur = L.toEUR(S, b.balance || 0, b.currency); const r = S.fx[b.currency]?.rate;
     return `<button class="li card" data-act="openBank" data-id="${b.id}" style="padding:16px"><div class="ic acc">${ico(b.icon, 19)}</div><div class="grow"><div class="t" style="font-weight:700">${esc(b.name)}</div><div class="s num">${L.fmt(b.balance || 0, b.currency, 2)}${b.currency !== 'EUR' ? (r ? ` · 1 € = ${L.symbol(b.currency)} ${r.toFixed(2)}` : ' · set exchange rate') : ''}</div></div><div class="num" style="font-size:18px;font-weight:800">${eur === null ? '–' : (b.currency === 'EUR' ? '' : '≈ ') + L.fmt(eur)}</div></button>`;
   }).join('');
   const hist = [];
-  for (const mv of S.moves) hist.push({ date: mv.date, label: potName(mv.potId), sub: mv.note || (mv.amount < 0 ? 'Withdrawal' : 'Added'), amount: mv.amount });
+  for (const mv of S.moves) hist.push({ date: mv.date, label: potName(mv.potId) === 'Unknown' ? (S.commitments.find((c) => c.id === mv.potId)?.name || 'Removed') : potName(mv.potId), sub: mv.note || (mv.amount < 0 ? 'Withdrawal' : 'Added'), amount: mv.amount });
   for (const [k, m] of Object.entries(S.months)) if (m.closed) {
     for (const [id, e] of Object.entries(m.closed.left || {})) if (e.dest && e.dest !== 'keep' && e.left) hist.push({ date: m.closed.at, label: potName(e.dest), sub: `${S.commitments.find((c) => c.id === id)?.name || S.pots.find((p) => p.id === id)?.name || 'Budget'} leftover · ${L.monthLabel(k, true)}`, amount: e.left });
     for (const x of m.closed.extras || []) hist.push({ date: m.closed.at, label: potName(x.dest), sub: x.label, amount: x.amount });
   }
+  for (const it of [...S.pots, ...S.commitments]) for (const d of L.deductionDates(it, t).slice(-3)) hist.push({ date: d, label: it.name, sub: 'Recurring charge', amount: -it.deduct.amount });
   hist.sort((a, b) => (a.date < b.date ? 1 : -1));
-  const together = togetherSection();
   return `<main class="screen"><div><div class="eyebrow">Running balances</div><h1 style="margin-top:4px">Pots</h1></div>
-  <div class="card pad"><div class="eyebrow">Set aside in total</div><div class="num" style="font-size:36px;font-weight:800;letter-spacing:-1px;margin-top:2px">${L.fmt(total)}</div><div class="sub">All pots and savings, in € · separate accounts are listed below</div>
+  <div class="card pad"><div class="eyebrow">In your pots</div><div class="num" style="font-size:36px;font-weight:800;letter-spacing:-1px;margin-top:2px">${L.fmt(inPots)}</div><div class="sub">All pots and savings · tap one to edit</div>
     <div class="grid2" style="margin-top:16px"><button class="btn primary small" style="width:100%" data-act="openModal" data-type="move" data-mode="add">${ico('plus', 16, 2.4)}Add money</button><button class="btn ghost small" style="width:100%" data-act="openModal" data-type="move" data-mode="withdraw">${ico('minus', 16, 2.4)}Withdraw</button></div></div>
-  ${S.pots.filter((p) => p.kind !== 'spend').map(card).join('')}${sav}
-  ${together}
-  ${sep ? `<div><h2 style="margin:6px 0 10px">Other accounts</h2>${sep}</div>` : ''}
-  <div><h2 style="margin:6px 0 10px">Recent moves</h2><div class="card list">${hist.slice(0, 8).map((h) => `<div class="li"><div class="grow"><div class="t" style="font-size:14.5px">${esc(h.label)}</div><div class="s">${esc(h.sub)} · ${esc(h.date)}</div></div><div class="num ${h.amount < 0 ? 'neg' : 'pos'} t">${L.fmtSigned(h.amount)}</div></div>`).join('') || '<div class="li muted">Nothing yet. Close a month or add money to a pot.</div>'}</div></div>
+  ${S.pots.map((p) => card('pot', p, p.id)).join('')}${card('savings', S.savings, 'savings')}
+  ${held.length ? `<div><h2 style="margin:6px 0 10px">Commitments with money in them</h2><div style="display:flex;flex-direction:column;gap:12px">${held.map((c) => card('commitment', c, c.id)).join('')}</div></div>` : ''}
+  ${togetherSection()}
+  ${sep ? `<div><h2 style="margin:6px 0 10px">Not counted in wealth</h2>${sep}</div>` : ''}
+  <div><h2 style="margin:6px 0 10px">Recent moves</h2><div class="card list">${hist.slice(0, 8).map((h) => `<div class="li"><div class="grow"><div class="t" style="font-size:14.5px">${esc(h.label)}</div><div class="s">${esc(h.sub)} · ${esc(h.date)}</div></div><div class="num ${h.amount < 0 ? 'neg' : 'pos'} t">${L.fmtSigned(h.amount, 'EUR', h.amount % 1 ? 2 : 0)}</div></div>`).join('') || '<div class="li muted">Nothing yet.</div>'}</div></div>
   </main>${navBar()}`;
 }
 
 function overviewView() {
-  const t = today(); const act = L.activeMonth(t, S.settings.salaryDay);
-  const closedKeys = Object.keys(S.months).filter((k) => S.months[k].closed).sort();
-  const lastClosed = closedKeys[closedKeys.length - 1]; const refKey = lastClosed || act; const year = refKey.slice(0, 4);
-  let list = [], caption = '', title = '';
-  if (ui.period === 'month') { const k = lastClosed || (S.months[act] ? act : null); if (k) list = [L.summarize(S, k)]; title = k ? L.monthLabel(k) : '–'; caption = k ? (S.months[k].closed ? `${L.monthLabel(k)} · closed` : `${L.monthLabel(k)} · planned, not closed yet`) : 'No months yet'; }
-  else if (ui.period === 'year') { list = closedKeys.filter((k) => k.startsWith(year)).map((k) => L.summarize(S, k)); title = year; caption = `${year} · ${list.length} closed month${list.length === 1 ? '' : 's'}`; }
-  else { list = closedKeys.map((k) => L.summarize(S, k)); title = 'All-time'; caption = `${closedKeys.length ? 'Since ' + L.monthLabel(closedKeys[0]) + ' · ' : ''}${list.length} closed month${list.length === 1 ? '' : 's'}`; }
-  const sum = L.sumSummaries(list); const empty = !list.length;
-  const kept = sum.salary ? Math.round((sum.saved + sum.invested) / sum.salary * 100) : 0;
+  const t = today(); const act = L.activeMonth(t, S.settings.salaryDay); const pb = balances();
+  const w = L.wealth(S, t, pb); const view = ui.period === 'all' ? 'all' : 'month';
+  const seg = [['month', 'This month'], ['all', 'All time']].map(([k, n]) => `<button aria-pressed="${view === k}" data-act="period" data-p="${k}">${n}</button>`).join('');
   const kpi = (l, v, n, dot) => `<div class="card kpi"><div class="row" style="gap:6px;font-size:12.5px;font-weight:600;color:var(--muted)"><span class="dot" style="background:${dot}"></span>${l}</div><div class="num v">${v}</div><div class="sub" style="font-size:12px;margin-top:2px">${n}</div></div>`;
-  const fp = sum.funPlanned ? Math.round(sum.funSpent / sum.funPlanned * 100) : 0;
-  const maxS = Math.max(1, ...sum.split.map((r) => Math.abs(r.amount)));
-  const bars = Array.from({ length: 12 }, (_, i) => { const k = `${year}-${String(i + 1).padStart(2, '0')}`; const s = S.months[k] ? L.summarize(S, k) : null; return { k, v: s ? s.saved + s.invested : 0, plan: s && !s.closed, has: !!s, m: L.monthLabel(k, true)[0] }; });
-  const maxB = Math.max(1, ...bars.map((b) => b.v));
-  const seg = [['month', 'Month'], ['year', 'Year'], ['all', 'All-time']].map(([k, n]) => `<button aria-pressed="${ui.period === k}" data-act="period" data-p="${k}">${n}</button>`).join('');
-  return `<main class="screen"><div><div class="eyebrow">${esc(caption)}</div><h1 style="margin-top:4px">Overview</h1></div>
-  <div class="seg" role="group" aria-label="Period" style="grid-template-columns:repeat(3,minmax(0,1fr))">${seg}</div>
-  ${empty ? `<div class="card pad muted" style="font-size:14px;line-height:1.5">Nothing to show for this period yet. Totals appear here once you close a month on payday.</div>` : ''}
-  <div class="grid2">${kpi('Saved', L.fmt(sum.saved), 'Pots + savings', 'var(--accent)')}${kpi('Invested', L.fmt(sum.invested), 'Contributions', 'var(--accent)')}${kpi('Spent', L.fmt(sum.spent), 'Commitments + fun', '#6B717D')}${kpi('Kept', kept + '%', 'of salary saved or invested', 'var(--accent)')}</div>
-  <div class="card pad"><div class="between"><h2 style="font-size:15px">Fun budget used</h2><span class="num" style="font-size:14px;font-weight:700">${fp}%</span></div><div class="bar" style="margin-top:12px"><i style="width:${Math.min(100, fp)}%"></i></div><div class="num muted" style="font-size:12.5px;margin-top:8px">${L.fmt(sum.funSpent)} spent of ${L.fmt(sum.funPlanned)}</div></div>
-  <div class="card pad"><h2 style="font-size:15px">Saved + invested per month</h2><div class="muted" style="font-size:12.5px;margin:2px 0 16px">${year} · dashed bars are planned, not closed</div>
-    <div class="chart" role="img" aria-label="Bar chart of saved plus invested per month in ${year}">${bars.map((b) => `<i class="${b.plan ? 'plan' : (ui.period === 'month' ? (b.k === lastClosed ? 'hot' : '') : (b.has ? 'hot' : ''))}" style="height:${b.has ? Math.max(3, Math.round(b.v / maxB * 148)) : 0}px"></i>`).join('')}</div><div class="months">${bars.map((b) => `<div>${b.m}</div>`).join('')}</div></div>
-  <div class="card pad"><h2 style="font-size:15px;margin-bottom:4px">Where the money went</h2>${sum.split.map((r) => `<div style="padding-top:10px"><div class="between" style="font-size:13.5px"><span style="font-weight:600">${esc(r.label)}</span><span class="num" style="font-weight:700">${L.fmt(r.amount)}</span></div><div class="bar" style="height:6px;margin-top:6px;background:#24272E"><i style="width:${Math.max(2, Math.round(Math.abs(r.amount) / maxS * 100))}%;background:${r.kept ? 'var(--accent)' : '#6B717D'}"></i></div></div>`).join('')}
-    <div class="row muted" style="gap:16px;margin-top:14px;font-size:12px"><span class="row" style="gap:6px"><span class="dot" style="background:#6B717D"></span>Spent</span><span class="row" style="gap:6px"><span class="dot" style="background:var(--accent)"></span>Saved or invested</span></div></div>
-  </main>${navBar()}`;
+  const split = (sum) => { const maxS = Math.max(1, ...sum.split.map((r) => Math.abs(r.amount)));
+    return `<div class="card pad"><h2 style="font-size:15px;margin-bottom:4px">Where the money went</h2>${sum.split.filter((r) => Math.abs(r.amount) > 0.004).map((r) => `<div style="padding-top:10px"><div class="between" style="font-size:13.5px"><span style="font-weight:600">${esc(r.label)}</span><span class="num" style="font-weight:700">${L.fmt(r.amount)}</span></div><div class="bar" style="height:6px;margin-top:6px;background:#24272E"><i style="width:${Math.max(2, Math.round(Math.abs(r.amount) / maxS * 100))}%;background:${r.kept ? 'var(--accent)' : '#6B717D'}"></i></div></div>`).join('')}
+    <div class="row muted" style="gap:16px;margin-top:14px;font-size:12px"><span class="row" style="gap:6px"><span class="dot" style="background:#6B717D"></span>Spent</span><span class="row" style="gap:6px"><span class="dot" style="background:var(--accent)"></span>Kept</span></div></div>`; };
+  const hero = `<div class="card pad"><div class="eyebrow">Total wealth</div><div class="num" style="font-size:38px;font-weight:800;letter-spacing:-1px;margin-top:2px">${L.fmt(w.total)}</div>
+    <div class="sub">${w.rows.filter((r) => r.included && r.counted).length} account${w.rows.filter((r) => r.included && r.counted).length === 1 ? '' : 's'} counted${w.excluded > 0.5 ? ` · ${L.fmt(w.excluded)} not counted` : ''}${w.rows.some((r) => r.noRate) ? ' · an account needs an exchange rate' : ''}</div></div>`;
+  let body = '';
+  if (view === 'month') {
+    const m = S.months[act]; const pk = L.paydayKeys(S, t); const np = L.nextPayday(t, S.settings.salaryDay);
+    const pay = `<div class="banner"><div class="ic solid">${ico('calendar')}</div><div class="grow" style="min-width:0"><div style="font-size:15px;font-weight:700">Next payday · ${np.getDate()} ${L.monthLabel(L.monthKeyOf(np), true)}</div><div style="font-size:13px;color:var(--soft);margin-top:2px">${pk.closeKey ? `Close ${L.monthLabel(pk.closeKey)}, then plan ${L.monthLabel(pk.planKey)}` : `Plan ${L.monthLabel(pk.planKey)}`}</div></div><button class="btn primary small" data-act="startPayday">Start</button></div>`;
+    // recurring charges still to come before next payday
+    const upcoming = [];
+    for (const it of [...S.pots, ...S.commitments]) { const d = it.deduct; if (!d?.amount) continue;
+      for (let i = 0; i < 2; i++) { const base = new Date(t.getFullYear(), t.getMonth() + i, 1); const k = L.monthKeyOf(base); const day = new Date(base.getFullYear(), base.getMonth(), Math.min(d.day, L.daysInMonth(k)));
+        if (day > t && day <= np && L.isoDate(day) >= d.since) upcoming.push({ it, day }); } }
+    upcoming.sort((a, b) => a.day - b.day);
+    const up = upcoming.length ? `<div><h2 style="margin-bottom:10px">Coming up before payday</h2><div class="card list">${upcoming.map(({ it, day }) => `<div class="li"><div class="ic">${ico(it.icon, 18)}</div><div class="grow"><div class="t" style="font-size:14.5px">${esc(it.name)}</div><div class="s">${day.getDate()} ${L.monthLabel(L.monthKeyOf(day), true)} · from ${esc(bankName(it.bankId))}</div></div><div class="num neg t">−${L.fmt(it.deduct.amount, 'EUR', it.deduct.amount % 1 ? 2 : 0)}</div></div>`).join('')}</div></div>` : '';
+    if (!m) body = `${pay}<div class="card pad" style="display:flex;flex-direction:column;gap:12px"><h2>No plan for ${L.monthLabel(act)} yet</h2><div class="muted" style="font-size:14px">It's pre-filled from your monthly amounts. Check it and confirm.</div><button class="btn primary" data-act="openPlan" data-key="${act}">Plan ${L.monthLabel(act)}</button></div>${up}`;
+    else {
+      const c = L.computeMonth(S, act); const sm = L.summarize(S, act, t); const sal = c.salary || 1; const wd = (v) => Math.max(0, Math.min(100, v / sal * 100));
+      const spendLeft = S.pots.filter((p) => p.kind === 'spend').reduce((a, p) => a + (pb[p.id] || 0), 0);
+      body = `${m.closed ? '' : pay}
+      <div class="card pad"><div class="between"><div><div class="eyebrow">${L.monthLabel(act)} · ${m.closed ? 'closed' : 'planned'}</div><div class="num" style="font-size:26px;font-weight:800;margin-top:2px">${L.fmt(c.salary)} <span class="muted" style="font-size:14px;font-weight:600">salary</span></div></div><button class="btn link" style="height:36px" data-act="go" data-r="month">Details</button></div>
+        <div class="stack" style="margin-top:14px"><div style="width:${wd(c.commitTotal)}%;background:#4A4F5A"></div><div style="width:${wd(c.potTotal)}%;background:var(--accent-mid)"></div><div style="flex:1;background:var(--accent)"></div></div>
+        <div class="legend" style="margin-top:12px"><div><div class="l"><span class="dot" style="background:#4A4F5A"></span>Commitments</div><div class="v num">${L.fmt(c.commitTotal)}</div></div><div><div class="l"><span class="dot" style="background:var(--accent-mid)"></span>Pots</div><div class="v num">${L.fmt(c.potTotal)}</div></div><div><div class="l"><span class="dot" style="background:var(--accent)"></span>Savings</div><div class="v num ${c.over ? 'neg' : ''}">${L.fmt(c.savings)}</div></div></div></div>
+      <div class="grid2">${kpi('Saved', L.fmt(sm.saved), 'Pots + savings', 'var(--accent)')}${kpi('Invested', L.fmt(sm.invested), 'This month', 'var(--accent)')}${kpi('Spending left', L.fmt(spendLeft), 'In spending pots', '#6B717D')}${kpi('Kept', (c.salary ? Math.round((sm.saved + sm.invested) / c.salary * 100) : 0) + '%', 'of salary', 'var(--accent)')}</div>
+      ${up}${split(sm)}`;
+    }
+  } else {
+    const keys = Object.keys(S.months).filter((k) => k <= act).sort();
+    const sum = L.sumSummaries(keys.map((k) => L.summarize(S, k, t)));
+    const accts = `<div><h2 style="margin-bottom:10px">By account</h2><div class="card list">${w.rows.map((r) => `<button class="li" ${r.bank.id ? `data-act="openBank" data-id="${r.bank.id}"` : 'data-act="go" data-r="manage"'}><div class="ic ${r.included ? 'acc' : ''}">${ico(r.bank.icon || 'bank', 18)}</div><div class="grow" style="min-width:0"><div class="t" style="font-size:15px">${esc(r.bank.name)}${r.included ? '' : '<span class="tag">Not counted</span>'}</div><div class="s">${r.noRate ? 'Needs an exchange rate' : r.bank.currency && r.bank.currency !== 'EUR' ? L.fmt(r.bank.balance || 0, r.bank.currency, 0) : (r.parts.length ? r.parts.map((p) => esc(p.name)).join(', ') : 'No pots')}${r.included && Math.abs((r.eur || 0) - r.counted) > 0.5 ? ` · ${L.fmt(r.counted)} counted` : ''}</div></div><div class="num t" style="white-space:nowrap;${r.included ? '' : 'color:var(--muted)'}">${r.eur === null ? '–' : (r.bank.currency && r.bank.currency !== 'EUR' ? '≈ ' : '') + L.fmt(r.eur)}</div></button>`).join('') || '<div class="li muted">Add your accounts under Manage.</div>'}</div></div>`;
+    const end = act; const bars = Array.from({ length: 12 }, (_, i) => { const k = L.addMonths(end, i - 11); const sm = S.months[k] ? L.summarize(S, k, t) : null; return { k, v: sm ? sm.saved + sm.invested : 0, has: !!sm, cur: k === act, m: L.monthLabel(k, true)[0] }; });
+    const maxB = Math.max(1, ...bars.map((b) => b.v));
+    const kept = sum.salary ? Math.round((sum.saved + sum.invested) / sum.salary * 100) : 0;
+    body = `${accts}
+    ${keys.length ? `<div class="grid2">${kpi('Saved', L.fmt(sum.saved), 'Pots + savings', 'var(--accent)')}${kpi('Invested', L.fmt(sum.invested), 'Contributions', 'var(--accent)')}${kpi('Spent', L.fmt(sum.spent), 'Commitments + spending', '#6B717D')}${kpi('Kept', kept + '%', `of salary · ${keys.length} month${keys.length === 1 ? '' : 's'}`, 'var(--accent)')}</div>
+    <div class="card pad"><h2 style="font-size:15px">Saved + invested per month</h2><div class="muted" style="font-size:12.5px;margin:2px 0 16px">Last 12 months · since ${L.monthLabel(keys[0])}</div>
+      <div class="chart" role="img" aria-label="Bar chart of saved plus invested per month">${bars.map((b) => `<i class="${b.cur ? 'plan' : (b.has ? 'hot' : '')}" style="height:${b.has ? Math.max(3, Math.round(b.v / maxB * 148)) : 0}px"></i>`).join('')}</div><div class="months">${bars.map((b) => `<div>${b.m}</div>`).join('')}</div></div>
+    ${split(sum)}` : '<div class="card pad muted" style="font-size:14px;line-height:1.5">Totals appear once you confirm your first month plan.</div>'}`;
+  }
+  return `<main class="screen"><div><div class="eyebrow">${t.getDate()} ${L.monthLabel(L.monthKeyOf(t))}</div><h1 style="margin-top:4px">Overview</h1></div>
+  <div class="seg" role="group" aria-label="Period" style="grid-template-columns:repeat(2,minmax(0,1fr))">${seg}</div>
+  ${hero}${body}</main>${navBar()}`;
 }
 
 function settingsView() {
   const a = S.settings.accent; const name = (ACCENTS.find((x) => x[1].toLowerCase() === a.toLowerCase()) || ['Custom'])[0];
   const h = (t) => `<h2 style="margin:0 0 10px;font-size:13px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:.6px">${t}</h2>`;
-  const banks = S.banks.map((b) => `<button class="li" data-act="openBank" data-id="${b.id}"><div class="ic ${b.archived ? '' : 'acc'}">${ico(b.icon, 19)}</div><div class="grow"><div class="t">${esc(b.name)}${b.archived ? '<span class="tag">Archived</span>' : ''}</div><div class="s">${esc(b.currency)} · ${b.rate != null ? b.rate + '% interest' : 'no interest set'}${b.separate ? ' · kept separate' : ''}</div></div>${ico('chevR', 18)}</button>`).join('');
   return `<main class="screen"><h1>Settings</h1>
   <div>${h('Accent colour')}<div class="card pad"><div class="swatches" role="radiogroup" aria-label="Accent colour">${ACCENTS.map(([n, c]) => `<button class="sw" role="radio" aria-checked="${c.toLowerCase() === a.toLowerCase()}" aria-label="${n}" data-act="accent" data-c="${c}" style="background:${c};${c.toLowerCase() === a.toLowerCase() ? `box-shadow:0 0 0 2px var(--card),0 0 0 4px ${c}` : ''}">${c.toLowerCase() === a.toLowerCase() ? ico('check', 18, 3) .replace('stroke="currentColor"', 'stroke="#0B0C0F"') : ''}</button>`).join('')}</div>
     <div style="font-size:13px;color:var(--muted);margin-top:12px"><b style="color:var(--text)">${name}</b> · <i>used for buttons, pots and highlights</i></div></div></div>
-  <div>${h('Banks &amp; spaces')}<div class="card list">${banks || '<div class="li muted">No banks yet</div>'}<button class="li" style="justify-content:center;border-top:1px dashed #33373F;min-height:46px;color:var(--accent);font-weight:700;font-size:13.5px" data-act="openBank" data-id="new">${ico('plus', 15, 2.2)}Add bank or space</button></div></div>
   ${store.household ? `<div>${h('Household')}${householdCard()}</div>` : ''}
   <div>${h('Payday &amp; data')}<div class="card list">
     <label class="li" style="min-height:56px"><span class="grow t">Salary day</span><span class="input right" style="width:80px;height:40px"><input class="num" type="number" min="1" max="31" value="${S.settings.salaryDay}" data-change="salaryDay" aria-label="Salary day"></span></label>
@@ -339,16 +404,71 @@ function settingsView() {
   </main>${navBar()}`;
 }
 
+
+// ---------- Manage: accounts, pots, commitments ----------
+function manageView() {
+  const pb = balances(); const tab = ui.mtab;
+  const seg = [['accounts', 'Accounts'], ['pots', 'Pots'], ['commitments', 'Commitments']].map(([k, n]) => `<button aria-pressed="${tab === k}" data-act="mtab" data-t="${k}">${n}</button>`).join('');
+  const row = (kind, it, id) => `<button class="li" data-act="openItem" data-kind="${kind}" data-id="${id}" data-back="manage"><div class="ic ${kind === 'commitment' ? '' : 'acc'}">${ico(it.icon || 'coins', 19)}</div><div class="grow" style="min-width:0"><div class="t">${esc(it.name || 'Savings')}</div><div class="s">${kind === 'savings' ? esc(bankName(it.bankId)) + ' · whatever is left of your salary' + (it.include === false ? '<span class="tag">Not in wealth</span>' : '') : itemSub(it, kind)}</div></div><div class="num t" style="white-space:nowrap">${L.fmt(pb[id] || 0)}</div></button>`;
+  const add = (label, act) => `<button class="li" style="justify-content:center;border-top:1px dashed #33373F;min-height:48px;color:var(--accent);font-weight:700;font-size:14px" ${act}>${ico('plus', 15, 2.2)}${label}</button>`;
+  let body = '';
+  if (tab === 'accounts') {
+    const w = L.wealth(S, today(), pb);
+    body = `<div class="card list">${S.banks.map((b) => { const r = w.rows.find((x) => x.bank.id === b.id); const val = b.archived ? '' : r?.noRate ? 'set rate' : L.fmt(r?.eur || 0);
+      return `<button class="li" data-act="openBank" data-id="${b.id}"><div class="ic ${b.archived ? '' : 'acc'}">${ico(b.icon, 19)}</div><div class="grow" style="min-width:0"><div class="t">${esc(b.name)}${b.archived ? '<span class="tag">Archived</span>' : ''}${b.shared ? '<span class="tag">Shared</span>' : ''}</div><div class="s">${esc(b.currency)}${b.rate != null ? ' · ' + b.rate + '%' : ''}${b.balance == null ? ' · from its pots' : ''}${b.include === false ? '<span class="tag">Not in wealth</span>' : ''}</div></div><div class="num t" style="white-space:nowrap">${val}</div></button>`; }).join('') || '<div class="li muted">No accounts yet</div>'}${add('Add account or space', 'data-act="openBank" data-id="new"')}</div>`;
+  } else if (tab === 'pots') {
+    body = `<div class="card list">${S.pots.map((p) => row('pot', p, p.id)).join('')}${row('savings', S.savings, 'savings')}${add('Add pot', 'data-act="openItem" data-kind="pot" data-id="new" data-back="manage"')}</div>`;
+  } else {
+    body = `<div class="card list">${S.commitments.map((c) => row('commitment', c, c.id)).join('') || '<div class="li muted">No commitments yet</div>'}${add('Add commitment', 'data-act="openItem" data-kind="commitment" data-id="new" data-back="manage"')}</div>`;
+  }
+  return `<main class="screen"><div><div class="eyebrow">Edit any time</div><h1 style="margin-top:4px">Manage</h1></div>
+  <div class="seg" role="group" aria-label="What to manage" style="grid-template-columns:repeat(3,minmax(0,1fr))">${seg}</div>${body}
+  <div class="muted" style="font-size:12.5px;line-height:1.5">Changes to monthly amounts fill in your next plans. Months you already confirmed keep their amounts; edit those under Month.</div></main>${navBar()}`;
+}
+
+function itemView() {
+  const { kind, id } = ui.item; const isNew = id === 'new'; const sav = kind === 'savings'; const pot = kind === 'pot';
+  const it = isNew ? { name: '', icon: pot ? 'spark' : 'home', bankId: activeBanks()[0]?.id || '', kind: 'save', goal: null, monthly: null, deduct: null, include: true, track: false } : itemOf(kind, id);
+  if (!it) { ui.route = ui.itemBack; return ''; }
+  const bal = isNew ? 0 : (balances()[sav ? 'savings' : id] || 0);
+  const rc = (name, val, label, checked) => `<label class="rchip"><input type="radio" name="${name}" value="${val}" ${checked ? 'checked' : ''}><span>${label}</span></label>`;
+  const h = (t) => `<h2 style="font-size:13px;color:var(--muted);text-transform:uppercase;letter-spacing:.6px;margin-bottom:10px">${t}</h2>`;
+  const title = sav ? 'Savings' : (isNew ? 'Add ' : 'Edit ') + (pot ? 'pot' : 'commitment');
+  const d = it.deduct || {};
+  return `<main class="screen noNav"><form id="itemForm" data-form="itemEdit" style="display:flex;flex-direction:column;gap:18px" novalidate>
+  <div class="row between" style="align-items:center"><button type="button" class="iconbtn" aria-label="Back" data-act="go" data-r="${ui.itemBack}">${ico('chevL')}</button><div style="font-size:15px;font-weight:700">${title}</div><button class="btn primary small" type="submit">Save</button></div>
+  ${sav ? '<div class="muted" style="font-size:13.5px;line-height:1.5">Savings collects whatever is left of your salary after commitments and pots, plus leftovers you send here.</div>' : `<label class="field">Name<span class="input"><input name="name" value="${esc(it.name)}" placeholder="${pot ? 'e.g. Netflix' : 'e.g. Rent + groceries'}" required></span></label>
+  <div>${h('Icon')}<div class="picker" role="radiogroup" aria-label="Icon">${PICK.map((k) => `<label><input type="radio" name="icon" value="${k}" aria-label="${k}" ${it.icon === k ? 'checked' : ''}><span>${ico(k, 20, 1.9)}</span></label>`).join('')}</div></div>`}
+  <label class="field">Account<span class="input"><select name="bankId"><option value="">No account</option>${activeBanks().map((b) => `<option value="${b.id}" ${it.bankId === b.id ? 'selected' : ''}>${esc(b.name)}</option>`).join('')}</select></span></label>
+  ${pot ? `<div>${h('Type')}<div class="rseg" style="grid-template-columns:repeat(3,minmax(0,1fr))">${rc('kind', 'spend', 'Spending', it.kind === 'spend')}${rc('kind', 'save', 'Saving', it.kind === 'save')}${rc('kind', 'invest', 'Investing', it.kind === 'invest')}</div></div>` : ''}
+  <div class="card pad" style="display:flex;flex-direction:column;gap:14px">
+    <label class="field">${isNew ? 'Balance right now' : 'Current balance'}<span class="input big hl"><span>€</span><input class="num" name="balance" inputmode="decimal" value="${isNew ? '' : L.round2(bal)}" placeholder="0"></span></label>
+    <div class="sub" style="margin:-6px 0 0;font-size:12px">${isNew ? 'What is in it today.' : 'Type the real amount if it is off. The difference is logged as a correction.'}</div>
+    ${sav ? '' : `<label class="field">Every month <i style="font-weight:500">(default)</i><span class="input hl"><span>€</span><input class="num" name="monthly" inputmode="decimal" value="${it.monthly ?? ''}" placeholder="0"></span></label>
+    <div class="sub" style="margin:-6px 0 0;font-size:12px">Pre-filled in each month's plan. You confirm it, and can change it for a single month.</div>`}
+  </div>
+  ${sav ? '' : `<div class="card pad" style="display:flex;flex-direction:column;gap:12px">
+    <label class="row between" style="min-height:40px"><span><span class="t" style="display:block;font-size:15px;font-weight:700">Recurring charge</span><span class="muted" style="font-size:12.5px">Leaves this ${pot ? 'pot' : 'commitment'} on the same day each month, e.g. Netflix on the 10th</span></span><input type="checkbox" name="hasDeduct" ${d.amount ? 'checked' : ''}></label>
+    <div class="grid2" id="deductBox" style="${d.amount ? '' : 'display:none'}"><label class="field">Amount<span class="input hl"><span>€</span><input class="num" name="dAmount" inputmode="decimal" value="${d.amount ?? (it.monthly || '')}" placeholder="0"></span></label>
+      <label class="field">Day of month<span class="input"><input class="num" name="dDay" type="number" min="1" max="31" value="${d.day ?? 1}"></span></label></div></div>`}
+  ${pot && it.kind !== 'spend' ? `<label class="field">Goal <i style="font-weight:500">(optional)</i><span class="input"><span>€</span><input class="num" name="goal" inputmode="decimal" value="${it.goal ?? ''}"></span></label>` : ''}
+  <div class="card list">
+    ${kind === 'commitment' ? `<label class="li" style="min-height:60px"><span class="grow"><span class="t" style="display:block">Track leftover at month-end</span><span class="s" style="display:block">Like rent + groceries, where you log what is left</span></span><input type="checkbox" name="track" ${it.track ? 'checked' : ''}></label>` : ''}
+    <label class="li" style="min-height:60px"><span class="grow"><span class="t" style="display:block">Count in total wealth</span><span class="s" style="display:block">Switch off for money that isn't really yours to count</span></span><input type="checkbox" name="include" ${it.include !== false ? 'checked' : ''}></label></div>
+  ${isNew || sav ? '' : `<button type="button" class="btn danger" data-act="removeItem" data-kind="${kind}" data-id="${id}">Remove ${pot ? 'pot' : 'commitment'}</button>`}
+  </form></main>`;
+}
+
 function bankView() {
-  const isNew = ui.bankId === 'new'; const b = isNew ? { id: null, name: '', icon: 'bank', type: 'account', parent: null, currency: 'EUR', balance: null, rate: null, payout: 'month', shared: false, note: '', archived: false, separate: false } : bankOf(ui.bankId);
-  const pb = L.potBalances(S); const computed = isNew ? 0 : (() => { const c = { ...b, balance: null }; return L.bankBalance(S, c, pb); })();
+  const isNew = ui.bankId === 'new'; const b = isNew ? { id: null, name: '', icon: 'bank', type: 'account', parent: null, currency: 'EUR', balance: null, rate: null, payout: 'month', shared: false, note: '', archived: false, include: true } : bankOf(ui.bankId);
+  const pb = balances(); const computed = isNew ? 0 : (() => { const c = { ...b, balance: null }; return L.bankBalance(S, c, pb); })();
   const cur = b.currency; const bal = b.balance !== null && b.balance !== undefined ? b.balance : computed;
   const ie = L.interestEstimate(bal, b.rate || 0, b.payout, today());
-  const linked = isNew ? [] : [...S.pots.filter((p) => p.bankId === b.id && p.kind !== 'spend').map((p) => [p.name, pb[p.id] || 0, p.icon]), ...(S.savings.bankId === b.id ? [['Savings', pb.savings || 0, 'coins']] : [])];
+  const linked = isNew ? [] : [...S.pots.filter((p) => p.bankId === b.id).map((p) => [p.name, pb[p.id] || 0, p.icon]), ...S.commitments.filter((c) => c.bankId === b.id).map((c) => [c.name, pb[c.id] || 0, c.icon]), ...(S.savings.bankId === b.id ? [['Savings', pb.savings || 0, 'coins']] : [])];
   const fx = S.fx[cur]; const common = ['EUR', 'MYR', 'USD', 'GBP', 'SGD'];
   const rc = (name, val, label, checked) => `<label class="rchip"><input type="radio" name="${name}" value="${val}" ${checked ? 'checked' : ''}><span>${label}</span></label>`;
   return `<main class="screen noNav"><form id="bankForm" data-form="bank" data-computed="${computed}" style="display:flex;flex-direction:column;gap:18px" novalidate>
-  <div class="row between" style="align-items:center"><button type="button" class="iconbtn" aria-label="Back" data-act="go" data-r="settings">${ico('chevL')}</button><div style="font-size:15px;font-weight:700">${isNew ? 'Add bank' : 'Edit bank'}</div><button class="btn primary small" type="submit">Save</button></div>
+  <div class="row between" style="align-items:center"><button type="button" class="iconbtn" aria-label="Back" data-act="go" data-r="${ui.bankBack || 'manage'}">${ico('chevL')}</button><div style="font-size:15px;font-weight:700">${isNew ? 'Add account' : 'Edit account'}</div><button class="btn primary small" type="submit">Save</button></div>
   <label class="field">Name<span class="input"><input name="name" value="${esc(b.name)}" placeholder="e.g. N26 · Emergency space" required></span></label>
   <div><h2 style="font-size:13px;color:var(--muted);text-transform:uppercase;letter-spacing:.6px;margin-bottom:10px">Icon</h2><div class="picker" role="radiogroup" aria-label="Icon">${PICK.map((k) => `<label><input type="radio" name="icon" value="${k}" aria-label="${k}" ${b.icon === k ? 'checked' : ''}><span>${ico(k, 20, 1.9)}</span></label>`).join('')}</div></div>
   <div><h2 style="font-size:13px;color:var(--muted);text-transform:uppercase;letter-spacing:.6px;margin-bottom:10px">Type</h2><div class="rseg" style="grid-template-columns:repeat(3,minmax(0,1fr))">${rc('type', 'account', 'Account', b.type === 'account')}${rc('type', 'space', 'Space', b.type === 'space')}${rc('type', 'invest', 'Investment', b.type === 'invest')}</div>
@@ -356,7 +476,7 @@ function bankView() {
   <div><h2 style="font-size:13px;color:var(--muted);text-transform:uppercase;letter-spacing:.6px;margin-bottom:10px">Currency</h2><div class="chips">${common.map((c) => rc('currency', c, c, cur === c)).join('')}${common.includes(cur) ? '' : rc('currency', cur, cur, true)}</div>
     <label class="field" style="margin-top:10px">Other currency code<span class="input"><input name="custom" maxlength="3" placeholder="e.g. CHF" autocapitalize="characters"></span></label></div>
   <div class="card pad" style="display:flex;flex-direction:column;gap:12px">
-    <label class="field">Current balance <i style="font-weight:500">(leave empty to use the pots linked to this bank)</i><span class="input hl" style="height:52px;font-size:20px"><span id="b-sym">${L.symbol(cur)}</span><input class="num" name="balance" inputmode="decimal" value="${b.balance ?? ''}" placeholder="${L.fmt(computed, cur, 2).replace(/^[^\d−-]*/, '')}" style="font-size:20px;font-weight:800"></span></label>
+    <label class="field">Current balance <i style="font-weight:500">(type the real balance, or leave empty to add up its pots)</i><span class="input hl" style="height:52px;font-size:20px"><span id="b-sym">${L.symbol(cur)}</span><input class="num" name="balance" inputmode="decimal" value="${b.balance ?? ''}" placeholder="${L.fmt(computed, cur, 2).replace(/^[^\d−-]*/, '')}" style="font-size:20px;font-weight:800"></span></label>
     <div id="fxBox" class="${cur === 'EUR' ? 'hide' : ''}" style="padding:12px;border-radius:10px;background:var(--accent-soft)"><div class="num" id="b-eur" style="font-size:17px;font-weight:800;color:var(--accent)"></div>
       <label class="field" style="margin-top:8px;color:var(--soft)">1 € = <span id="b-fxsym">${L.symbol(cur)}</span> <span class="input right" style="height:44px"><input class="num" name="fxrate" inputmode="decimal" value="${fx?.rate ?? ''}" placeholder="exchange rate"></span></label>
       <div class="row between" style="margin-top:6px"><span class="sub" style="margin:0;font-size:12px">${fx ? `${fx.manual ? 'Entered by you' : 'ECB reference rate'} · ${esc(fx.date)}` : 'No rate yet'}</span><button type="button" class="btn link" style="height:36px" data-act="fxRefresh" data-cur="${cur}">${ico('refresh', 15)}Refresh</button></div>
@@ -366,9 +486,9 @@ function bankView() {
       <div class="field" style="color:var(--soft)">Paid out<div class="rseg" style="grid-template-columns:repeat(2,minmax(0,1fr));height:48px;padding:3px;background:var(--field)">${rc('payout', 'month', 'Monthly', b.payout === 'month')}${rc('payout', 'quarter', 'Quarterly', b.payout === 'quarter')}</div></div></div>
     <div style="padding:14px;border-radius:12px;background:var(--card)"><div style="font-size:13px;color:var(--soft)" id="i-label">Expected on ${ie.end.getDate()} ${L.monthLabel(L.monthKeyOf(ie.end), true)}</div><div class="num pos" id="i-amt" style="font-size:30px;font-weight:800;letter-spacing:-.5px;margin-top:2px">≈ ${L.fmt(ie.amount, cur, 2)}</div><div class="num muted" id="i-basis" style="font-size:12.5px;margin-top:4px"></div><div class="num muted" id="i-year" style="font-size:12.5px;margin-top:2px"></div></div>
     <div class="sub tilt" style="font-size:12px;line-height:1.5;margin:0">An estimate. It assumes the balance stays the same, and your bank may deduct tax first.</div></div>
-  ${S.householdId ? `<label class="field">Shared account <i style="font-weight:500">(what you pay into it counts as your share)</i><span class="input"><select name="sharedAccountId"><option value="">None, this is just mine</option>${sharedAccounts().map((a) => `<option value="${a.id}" ${b.sharedAccountId === a.id ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}</select></span></label>` : ''}
-  <div class="card list"><label class="li" style="min-height:56px"><span class="grow t">Shared with partner</span><input type="checkbox" name="shared" ${b.shared ? 'checked' : ''}></label>
-    <label class="li" style="min-height:56px"><span class="grow"><span class="t" style="display:block">Keep separate from totals</span><span class="s" style="display:block">Listed under "Other accounts", not added to pot totals</span></span><input type="checkbox" name="separate" ${b.separate || (!isNew && b.currency !== 'EUR') ? 'checked' : ''}></label>
+  <div class="card list"><label class="li" style="min-height:60px"><span class="grow"><span class="t" style="display:block">Shared with partner</span><span class="s" style="display:block">Shows under Pots → Together</span></span><input type="checkbox" name="shared" ${b.shared ? 'checked' : ''}></label>
+    ${S.householdId && sharedAccounts().length ? `<label class="field" style="padding:4px 14px 12px">Which shared account is it?<span class="input"><select name="sharedAccountId"><option value="">New shared account (uses this name)</option>${sharedAccounts().map((a) => `<option value="${a.id}" ${b.sharedAccountId === a.id ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}</select></span></label>` : ''}
+    <label class="li" style="min-height:60px"><span class="grow"><span class="t" style="display:block">Count in total wealth</span><span class="s" style="display:block">Off: shown separately, e.g. your Malaysian account</span></span><input type="checkbox" name="include" ${b.include !== false ? 'checked' : ''}></label>
     <label class="field" style="padding:12px 14px 14px">Note<span class="input"><input name="note" value="${esc(b.note)}" placeholder="e.g. standing order on the 28th" style="font-weight:500;font-size:14.5px"></span></label></div>
   ${linked.length ? `<div><h2 style="margin-bottom:10px">Linked pots</h2><div class="card list">${linked.map(([n, v, i]) => `<div class="li"><div class="ic acc" style="width:36px;height:36px">${ico(i, 18)}</div><div class="grow t" style="font-size:15px">${esc(n)}</div><div class="num t">${L.fmt(v)}</div></div>`).join('')}</div></div>` : ''}
   ${isNew ? '' : `<button type="button" class="btn ghost" data-act="archiveBank" data-id="${b.id}">${b.archived ? 'Restore account' : 'Archive account'}</button>`}
@@ -392,20 +512,8 @@ function modalView() {
   const m = ui.modal; if (!m) return '';
   const wrap = (title, body) => `<div class="sheet-back" data-act="closeModal" data-bg="1"><form class="sheet" data-form="${m.type}" role="dialog" aria-modal="true" aria-label="${esc(title)}" novalidate><div class="between" style="align-items:center"><h2 style="font-size:19px">${esc(title)}</h2><button type="button" class="iconbtn" aria-label="Close" data-act="closeModal">${ico('minus', 16, 2.4).replace('M5 12h14', 'M6 6l12 12M18 6 6 18')}</button></div>${body}</form></div>`;
   const rc = (name, val, label, checked) => `<label class="rchip"><input type="radio" name="${name}" value="${val}" ${checked ? 'checked' : ''}><span>${label}</span></label>`;
-  if (m.type === 'item') {
-    const pot = m.kind === 'pot'; const it = m.id === 'new' ? { name: '', icon: pot ? 'spark' : 'home', bankId: activeBanks()[0]?.id, kind: 'save', goal: null, track: false } : (pot ? S.pots : S.commitments).find((x) => x.id === m.id);
-    return wrap((m.id === 'new' ? 'Add ' : 'Edit ') + (pot ? 'pot' : 'commitment'), `
-    <label class="field">Name<span class="input"><input name="name" value="${esc(it.name)}" required></span></label>
-    <div class="picker" role="radiogroup" aria-label="Icon">${PICK.map((k) => `<label><input type="radio" name="icon" value="${k}" aria-label="${k}" ${it.icon === k ? 'checked' : ''}><span>${ico(k, 20, 1.9)}</span></label>`).join('')}</div>
-    <label class="field">Bank or space<span class="input"><select name="bankId">${activeBanks().map((b) => `<option value="${b.id}" ${it.bankId === b.id ? 'selected' : ''}>${esc(b.name)}</option>`).join('')}</select></span></label>
-    ${pot ? `<div class="rseg" style="grid-template-columns:repeat(3,minmax(0,1fr))">${rc('kind', 'spend', 'Spending', it.kind === 'spend')}${rc('kind', 'save', 'Saving', it.kind === 'save')}${rc('kind', 'invest', 'Investing', it.kind === 'invest')}</div>
-      <label class="field">Goal in € <i style="font-weight:500">(optional)</i><span class="input"><span>€</span><input class="num" name="goal" inputmode="decimal" value="${it.goal ?? ''}"></span></label>
-      <label class="field">Balance before you started tracking<span class="input"><span>€</span><input class="num" name="opening" inputmode="decimal" value="${it.opening || ''}" placeholder="0"></span></label>`
-      : `<label class="row between" style="min-height:48px"><span><span class="t" style="display:block;font-size:15px;font-weight:600">Track leftover at month-end</span><span class="muted" style="font-size:12.5px">Like rent + groceries, where you log what is left</span></span><input type="checkbox" name="track" ${it.track ? 'checked' : ''}></label>`}
-    <button class="btn primary" type="submit">Save</button>${m.id === 'new' ? '' : `<button type="button" class="btn danger" data-act="removeItem" data-kind="${m.kind}" data-id="${m.id}">Remove</button>`}`);
-  }
   if (m.type === 'move') {
-    const targets = [...S.pots.filter((p) => p.kind !== 'spend').map((p) => [p.id, p.name]), ['savings', 'Savings']]; const w = m.mode === 'withdraw';
+    const targets = [...S.pots.map((p) => [p.id, p.name]), ['savings', 'Savings']]; const w = m.mode === 'withdraw';
     return wrap(w ? 'Withdraw from a pot' : 'Add money to a pot', `<label class="field">Pot<span class="input"><select name="potId">${targets.map(([id, n]) => `<option value="${id}">${esc(n)}</option>`).join('')}</select></span></label>
     <label class="field">Amount<span class="input big hl"><span>€</span><input class="num" name="amount" inputmode="decimal" placeholder="0" required></span></label>
     <label class="field">Note <i style="font-weight:500">(optional)</i><span class="input"><input name="note" placeholder="${w ? 'e.g. Trip to Lisbon' : 'e.g. birthday money'}" style="font-weight:500;font-size:15px"></span></label>
@@ -440,8 +548,8 @@ function render() {
   else if (S === undefined) html = '<div class="boot">Loading your plan…</div>';
   else if (S === null) html = onboardView();
   else {
-    const views = { month: monthView, plan: planView, close: closeView, pots: potsView, overview: overviewView, settings: settingsView, bank: bankView };
-    html = (views[ui.route] || monthView)() + modalView();
+    const views = { month: monthView, plan: planView, close: closeView, pots: potsView, overview: overviewView, settings: settingsView, bank: bankView, manage: manageView, item: itemView };
+    html = (views[ui.route] || overviewView)() + modalView();
   }
   const active = document.activeElement; const id = active?.id;
   app.innerHTML = html + (ui.toastMsg ? `<div class="toast" role="status">${esc(ui.toastMsg)}</div>` : '');
@@ -451,7 +559,7 @@ function render() {
 
 // ---------- actions ----------
 function initPlanDraft(key) {
-  const src = S.months[key] ? { salary: S.months[key].salary, amounts: { ...S.months[key].amounts } } : L.latestAmountsBefore(S, key);
+  const src = S.months[key] ? { salary: S.months[key].salary, amounts: { ...S.months[key].amounts } } : L.planDefaults(S, key);
   ui.planKey = key; ui.draft = { salary: src.salary || 0, amounts: src.amounts };
 }
 function initCloseDraft(key) {
@@ -511,12 +619,14 @@ function act(name, d, el, ev) {
     case 'removeItem': {
       if (!confirm('Remove this? Its past amounts stay in closed months, but it disappears from your plan and balances.')) break;
       mutate((s) => { if (d.kind === 'pot') s.pots = s.pots.filter((x) => x.id !== d.id); else s.commitments = s.commitments.filter((x) => x.id !== d.id); });
-      ui.modal = null; if (ui.draft) delete ui.draft.amounts[d.id]; render(); break;
+      if (ui.draft) delete ui.draft.amounts[d.id]; ui.route = ui.itemBack || 'manage'; render(); toast('Removed'); break;
     }
     case 'period': ui.period = d.p; render(); break;
+    case 'mtab': ui.mtab = d.t; render(); break;
+    case 'openItem': ui.item = { kind: d.kind, id: d.id }; ui.itemBack = d.back || 'manage'; ui.route = 'item'; ui.modal = null; render(); window.scrollTo(0, 0); break;
     case 'accent': mutate((s) => { s.settings.accent = d.c; }); break;
-    case 'openBank': ui.bankId = d.id; ui.route = 'bank'; render(); window.scrollTo(0, 0); break;
-    case 'archiveBank': mutate((s) => { const b = s.banks.find((x) => x.id === d.id); b.archived = !b.archived; }); ui.route = 'settings'; render(); break;
+    case 'openBank': ui.bankId = d.id; ui.bankBack = ui.route === 'pots' ? 'pots' : 'manage'; ui.route = 'bank'; render(); window.scrollTo(0, 0); break;
+    case 'archiveBank': mutate((s) => { const b = s.banks.find((x) => x.id === d.id); b.archived = !b.archived; }); ui.route = 'manage'; render(); break;
     case 'fxRefresh': { if (S.fx[d.cur]) S.fx[d.cur].manual = false; refreshFx(true); break; }
     case 'exportJson': download('finance-backup.json', JSON.stringify(S, null, 2), 'application/json'); break;
     case 'exportCsv': exportCsv(); break;
@@ -531,17 +641,18 @@ function act(name, d, el, ev) {
     }
     case 'removeShared': {
       if (!confirm('Remove this shared account for both of you?')) break;
-      saveShared((x) => { x.accounts = x.accounts.filter((a) => a.id !== d.id); x.entries = x.entries.filter((e) => e.accountId !== d.id); }); ui.modal = null; render(); break;
+      saveShared((x) => { x.accounts = x.accounts.filter((a) => a.id !== d.id); x.entries = x.entries.filter((e) => e.accountId !== d.id); });
+      mutate((s) => { for (const b of s.banks) if (b.sharedAccountId === d.id) { b.sharedAccountId = null; b.shared = false; } }); ui.modal = null; render(); break;
     }
-    case 'clearLocal': if (confirm('Delete all data stored on this device?')) { store.clear(); S = null; ui.route = 'month'; render(); } break;
+    case 'clearLocal': if (confirm('Delete all data stored on this device?')) { store.clear(); S = null; ui.route = 'overview'; render(); } break;
     case 'authMode': ui.authMode = ui.authMode === 'in' ? 'up' : 'in'; ui.authError = ''; render(); break;
     case 'reset': {
       const email = $('input[name=email]')?.value.trim(); if (!email) { ui.authError = 'Type your email first, then tap "Forgot password?".'; render(); break; }
       store.reset(email).then(() => toast('Password reset email sent')).catch((e) => { ui.authError = authMsg(e); render(); }); break;
     }
     case 'seed': {
-      const t = today(); S = d.kind === 'demo' ? L.demoState(t) : d.kind === 'usual' ? L.seedState() : L.emptyState();
-      S.settings.accent = localStorage.getItem('finapp-accent') || S.settings.accent; store.save(S); ui.route = 'month'; render();
+      const t = today(); S = normalize(d.kind === 'demo' ? L.demoState(t) : d.kind === 'usual' ? L.seedState() : L.emptyState());
+      S.settings.accent = localStorage.getItem('finapp-accent') || S.settings.accent; store.save(S); ui.route = 'overview'; render();
       if (d.kind !== 'empty') toast(d.kind === 'demo' ? 'Sample data loaded' : 'Structure ready. Plan your first month.');
       break;
     }
@@ -565,19 +676,45 @@ function submit(form) {
     const email = String(f.get('email') || '').trim(), pw = String(f.get('password') || '');
     if (!email || !pw) { ui.authError = 'Enter your email and password.'; render(); return; }
     ui.authError = ''; (ui.authMode === 'up' ? store.signUp(email, pw) : store.signIn(email, pw)).catch((e) => { ui.authError = authMsg(e); render(); });
-  } else if (kind === 'item') {
-    const m = ui.modal; const name = String(f.get('name') || '').trim(); if (!name) return;
-    const base = { name, icon: f.get('icon') || 'coins', bankId: f.get('bankId') };
+  } else if (kind === 'itemEdit') {
+    const { kind: k, id } = ui.item; const isNew = id === 'new'; const sav = k === 'savings';
+    const name = String(f.get('name') || '').trim(); if (!sav && !name) { toast('Give it a name'); return; }
+    const num = (n) => { const v = String(f.get(n) ?? '').trim(); return v === '' ? null : L.parseNum(v); };
+    const t = L.isoDate(today()); const tomorrow = L.isoDate(new Date(today().getTime() + 86400000));
+    const pbNow = balances(); const newId = isNew ? L.uid() : id;
     mutate((s) => {
-      if (m.kind === 'pot') {
-        const extra = { kind: f.get('kind') || 'save', goal: f.get('goal') ? L.parseNum(f.get('goal')) : null, opening: L.parseNum(f.get('opening')) };
-        if (m.id === 'new') s.pots.push({ id: L.uid(), ...base, ...extra }); else Object.assign(s.pots.find((x) => x.id === m.id), base, extra);
-      } else {
-        const extra = { track: f.get('track') === 'on' };
-        if (m.id === 'new') s.commitments.push({ id: L.uid(), ...base, ...extra }); else Object.assign(s.commitments.find((x) => x.id === m.id), base, extra);
+      let it;
+      if (sav) it = s.savings;
+      else if (isNew) { it = { id: newId, opening: 0, goal: null, deduct: null }; (k === 'pot' ? s.pots : s.commitments).push(it); }
+      else it = (k === 'pot' ? s.pots : s.commitments).find((x) => x.id === id);
+      it.bankId = f.get('bankId') || null; it.include = f.get('include') === 'on';
+      if (!sav) {
+        Object.assign(it, { name, icon: f.get('icon') || it.icon || 'coins', monthly: num('monthly') });
+        if (k === 'pot') { it.kind = f.get('kind') || 'save'; it.goal = it.kind === 'spend' ? null : num('goal'); } else it.track = f.get('track') === 'on';
+        // recurring charge: when it changes, past charges are folded into the starting balance so history stays put
+        const want = f.get('hasDeduct') === 'on' ? { amount: Math.abs(num('dAmount') || 0), day: Math.max(1, Math.min(31, parseInt(f.get('dDay'), 10) || 1)) } : null;
+        const had = it.deduct && it.deduct.amount > 0 ? it.deduct : null;
+        const same = had && want && had.amount === want.amount && had.day === want.day;
+        if (!same) {
+          if (had) { it.opening = (it.opening || 0) - L.deductionDates(it, today()).length * had.amount; }
+          it.deduct = want && want.amount ? { ...want, since: isNew ? t : (had ? tomorrow : t) } : null;
+        }
+      }
+      // balance: new items start with it; existing ones get a correction if it was changed
+      const typed = num('balance');
+      if (isNew) it.opening = (it.opening || 0) + (typed || 0) + (it.deduct ? 0 : 0);
+      else if (typed !== null) {
+        const before = L.potBalances(s, today())[sav ? 'savings' : id] || 0; const diff = L.round2(typed - before);
+        if (Math.abs(diff) >= 0.005) s.moves.push({ id: L.uid(), date: t, potId: sav ? 'savings' : id, amount: diff, note: 'Balance corrected' });
+      }
+      if (isNew && it.deduct && it.deduct.since === t) {
+        // a charge due today counts straight away; keep the typed balance as "right now"
+        it.opening += L.deductionDates(it, today()).length * it.deduct.amount;
       }
     });
-    ui.modal = null; render();
+    void pbNow;
+    if (isNew && ui.itemBack === 'plan' && ui.draft) { const it = itemOf(k, newId); if (it?.monthly) ui.draft.amounts[newId] = it.monthly; }
+    ui.route = ui.itemBack; render(); window.scrollTo(0, 0); toast('Saved');
   } else if (kind === 'move') {
     const v = Math.abs(L.parseNum(f.get('amount'))); if (!v) return; const w = f.get('mode') === 'withdraw';
     mutate((s) => { s.moves.push({ id: L.uid(), date: L.isoDate(today()), potId: f.get('potId'), amount: w ? -v : v, note: String(f.get('note') || '').trim() }); });
@@ -604,13 +741,14 @@ function submit(form) {
     const name = String(f.get('name') || '').trim(); if (!name) { toast('Give the bank a name'); return; }
     const cur = (String(f.get('custom') || '').toUpperCase().trim().slice(0, 3)) || f.get('currency') || 'EUR';
     const bal = String(f.get('balance') || '').trim(); const rate = String(f.get('rate') || '').trim(); const type = f.get('type') || 'account';
-    const nb = { name, icon: f.get('icon') || 'bank', type, parent: type === 'space' ? (f.get('parent') || null) : null, currency: cur, balance: bal === '' ? null : L.parseNum(bal), rate: rate === '' ? null : L.parseRate(rate), payout: f.get('payout') || 'month', shared: f.get('shared') === 'on', sharedAccountId: f.get('sharedAccountId') || null, separate: f.get('separate') === 'on', note: String(f.get('note') || '').trim() };
+    const nb = { name, icon: f.get('icon') || 'bank', type, parent: type === 'space' ? (f.get('parent') || null) : null, currency: cur, balance: bal === '' ? null : L.parseNum(bal), rate: rate === '' ? null : L.parseRate(rate), payout: f.get('payout') || 'month', shared: f.get('shared') === 'on', include: f.get('include') === 'on', note: String(f.get('note') || '').trim() };
     const fxr = L.parseRate(f.get('fxrate'));
     mutate((s) => {
-      if (ui.bankId === 'new') s.banks.push({ id: L.uid(), archived: false, ...nb }); else Object.assign(s.banks.find((x) => x.id === ui.bankId), nb);
+      let bk; if (ui.bankId === 'new') { bk = { id: L.uid(), archived: false, ...nb }; s.banks.push(bk); } else { bk = s.banks.find((x) => x.id === ui.bankId); Object.assign(bk, nb); delete bk.separate; }
+      const pick = f.get('sharedAccountId'); if (!nb.shared) bk.sharedAccountId = null; else if (pick !== null) bk.sharedAccountId = pick || null;
       if (cur !== 'EUR' && fxr > 0 && fxr !== s.fx[cur]?.rate) s.fx[cur] = { rate: fxr, date: L.isoDate(today()), manual: true };
     });
-    ui.route = 'settings'; render(); window.scrollTo(0, 0); toast('Bank saved'); if (cur !== 'EUR' && !S.fx[cur]) refreshFx(true);
+    ui.route = ui.bankBack || 'manage'; render(); window.scrollTo(0, 0); toast('Account saved'); syncSharedBanks(); if (cur !== 'EUR' && !S.fx[cur]) refreshFx(true);
   }
 }
 
@@ -629,8 +767,9 @@ document.addEventListener('input', (e) => {
 document.addEventListener('change', (e) => {
   const t = e.target;
   if (t.dataset?.change === 'salaryDay') { const v = Math.max(1, Math.min(31, parseInt(t.value, 10) || 27)); mutate((s) => { s.settings.salaryDay = v; }); }
+  else if (t.name === 'hasDeduct' && t.closest('#itemForm')) { const b = $('#deductBox'); if (b) b.style.display = t.checked ? '' : 'none'; }
   else if (t.closest('#bankForm')) {
-    if (t.name === 'currency' || t.name === 'custom') { const sep = $('#bankForm input[name=separate]'); const c = (String(new FormData($('#bankForm')).get('custom') || '').trim()) || t.value; if (sep && t.name === 'currency') sep.checked = t.value !== 'EUR'; void c; }
+    if (t.name === 'currency') { const inc = $('#bankForm input[name=include]'); if (inc) inc.checked = t.value === 'EUR'; }
     bankLive();
   }
 });

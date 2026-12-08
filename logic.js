@@ -105,6 +105,9 @@ export function demoState(today = new Date()) {
   a(s.commitments, 'Rent + groceries', 1100); a(s.commitments, 'Insurance', 120); a(s.commitments, 'Deutschlandticket', 63); a(s.commitments, 'Mum', 200);
   a(s.pots, 'Fun', 350); a(s.pots, 'Investments', 400); a(s.pots, 'Emergency fund', 150); a(s.pots, 'Holiday', 150); a(s.pots, 'Future house', 300);
   const k = activeMonth(today, s.settings.salaryDay);
+  for (const it of [...s.commitments, ...s.pots]) it.monthly = amounts[it.id] ?? null;
+  const nf = s.pots.find((p) => p.name === 'Fun');
+  s.pots.push({ id: uid(), name: 'Netflix', icon: 'music', kind: 'save', bankId: nf.bankId, goal: null, opening: 5, monthly: 5, include: true, deduct: { amount: 5, day: 10, since: isoDate(today) } });
   s.months[addMonths(k, -1)] = { salary: 3200, amounts: { ...amounts }, closed: { at: isoDate(today), left: {}, extras: [] } };
   s.months[k] = { salary: 3200, amounts: { ...amounts }, closed: null };
   return s;
@@ -121,21 +124,94 @@ export function computeMonth(s, key, amountsOverride, salaryOverride) {
   return { salary, commitTotal, potTotal, afterCommit, savings, over: savings < 0 };
 }
 
-// Balances are always derived from opening balances + closed months + manual moves, so reopening/editing stays consistent.
-export function potBalances(s) {
-  const bal = { savings: s.savings.opening || 0 };
-  for (const p of s.pots) if (p.kind !== 'spend') bal[p.id] = p.opening || 0;
-  for (const key of Object.keys(s.months).sort()) {
-    const m = s.months[key];
-    if (!m.closed) continue;
-    const c = computeMonth(s, key);
-    for (const p of s.pots) if (p.kind !== 'spend') bal[p.id] += m.amounts[p.id] || 0;
-    bal.savings += c.savings;
-    for (const e of Object.values(m.closed.left || {})) if (e.dest && e.dest !== 'keep' && bal[e.dest] !== undefined) bal[e.dest] += e.left || 0;
-    for (const x of m.closed.extras || []) if (bal[x.dest] !== undefined) bal[x.dest] += x.amount || 0;
+// Recurring charge on a set day (e.g. Netflix €5 on the 10th). Returns the ISO dates it has already happened on.
+export function deductionDates(item, today = new Date()) {
+  const d = item?.deduct; if (!d || !(d.amount > 0) || !d.day || !d.since) return [];
+  const until = isoDate(today); const out = []; let k = d.since.slice(0, 7); let guard = 0;
+  while (k <= until.slice(0, 7) && guard++ < 600) {
+    const iso = k + '-' + String(Math.min(d.day, daysInMonth(k))).padStart(2, '0');
+    if (iso >= d.since && iso <= until) out.push(iso);
+    k = addMonths(k, 1);
   }
+  return out;
+}
+export const isTracked = (s, it) => (s.pots.includes(it) ? it.kind === 'spend' : !!it.track);
+const hasDeduct = (it) => !!(it.deduct && it.deduct.amount > 0);
+
+// Balances are derived from: starting balance + confirmed months (once their payday has come) + month-end updates
+// + recurring charges + manual changes. Deriving keeps reopening/editing consistent.
+// - Saving/investing pots keep what goes in (minus their recurring charge, if any).
+// - Spending pots and "track leftover" commitments hold the money until you close the month; then what was spent leaves.
+// - Other commitments are paid straight away, unless they have a recurring charge day (then it leaves on that day).
+export function potBalances(s, today = new Date()) {
+  const act = activeMonth(today, s.settings.salaryDay);
+  const bal = { savings: s.savings.opening || 0 };
+  const items = [...s.commitments, ...s.pots];
+  for (const it of items) bal[it.id] = it.opening || 0;
+  for (const key of Object.keys(s.months).sort()) {
+    if (key > act) continue;
+    const m = s.months[key]; const c = computeMonth(s, key);
+    bal.savings += c.savings;
+    for (const it of items) {
+      const amt = m.amounts?.[it.id] || 0;
+      bal[it.id] += amt;
+      if (isTracked(s, it)) {
+        if (m.closed) {
+          const l = m.closed.left?.[it.id]; const left = l?.left || 0;
+          bal[it.id] -= amt - left; // what was spent
+          if (l && l.dest && l.dest !== 'keep') { bal[it.id] -= left; if (bal[l.dest] !== undefined) bal[l.dest] += left; }
+        }
+      } else if (!s.pots.includes(it) && !hasDeduct(it)) bal[it.id] -= amt; // paid straight away
+    }
+    for (const x of m.closed?.extras || []) if (bal[x.dest] !== undefined) bal[x.dest] += x.amount || 0;
+  }
+  for (const it of items) if (hasDeduct(it)) bal[it.id] -= deductionDates(it, today).length * it.deduct.amount;
   for (const mv of s.moves) if (bal[mv.potId] !== undefined) bal[mv.potId] += mv.amount || 0;
+  for (const k of Object.keys(bal)) bal[k] = round2(bal[k]);
   return bal;
+}
+
+// Default amounts for a month plan: each item's own default, otherwise last month's amount.
+export function planDefaults(s, key) {
+  const prev = latestAmountsBefore(s, key); const amounts = {};
+  for (const it of [...s.commitments, ...s.pots]) {
+    const v = it.monthly !== null && it.monthly !== undefined && it.monthly !== '' ? Number(it.monthly) : prev.amounts[it.id];
+    if (v) amounts[it.id] = v;
+  }
+  return { salary: prev.salary || s.settings.salary || 0, amounts };
+}
+
+// Total wealth. Counts per account: the pots/commitments you include, plus money in the account that no pot holds
+// (only known when you type the account's real balance). An account switched off counts nothing.
+export function wealth(s, today = new Date(), pb = potBalances(s, today)) {
+  const inc = (o) => o?.include !== false;
+  const items = [...s.commitments, ...s.pots];
+  const partsOf = (bankId) => {
+    const p = items.filter((i) => i.bankId === bankId).map((i) => ({ id: i.id, name: i.name, icon: i.icon, bal: pb[i.id] || 0, include: inc(i) }));
+    if (s.savings.bankId === bankId) p.push({ id: 'savings', name: 'Savings', icon: 'coins', bal: pb.savings || 0, include: inc(s.savings) });
+    return p.filter((x) => Math.abs(x.bal) > 0.004 || x.id === 'savings');
+  };
+  const rows = []; let total = 0, excluded = 0;
+  const active = s.banks.filter((b) => !b.archived);
+  for (const b of active) {
+    const parts = partsOf(b.id); const itemsSum = parts.reduce((t, p) => t + p.bal, 0);
+    const manual = b.balance !== null && b.balance !== undefined && b.balance !== '';
+    const eurManual = manual ? toEUR(s, Number(b.balance), b.currency) : null;
+    if (manual && eurManual === null) { rows.push({ bank: b, eur: null, counted: 0, included: inc(b), unassigned: 0, parts, noRate: true }); continue; }
+    const actual = manual ? eurManual : itemsSum; const unassigned = manual ? eurManual - itemsSum : 0;
+    const counted = inc(b) ? unassigned + parts.filter((p) => p.include).reduce((t, p) => t + p.bal, 0) : 0;
+    total += counted; excluded += actual - counted;
+    rows.push({ bank: b, eur: round2(actual), counted: round2(counted), included: inc(b), unassigned: round2(unassigned), parts });
+  }
+  const homeless = items.filter((i) => !active.some((b) => b.id === i.bankId)).map((i) => ({ id: i.id, name: i.name, icon: i.icon, bal: pb[i.id] || 0, include: inc(i) }));
+  if (!active.some((b) => b.id === s.savings.bankId)) homeless.push({ id: 'savings', name: 'Savings', icon: 'coins', bal: pb.savings || 0, include: inc(s.savings) });
+  const loose = homeless.filter((x) => Math.abs(x.bal) > 0.004);
+  if (loose.length) {
+    const counted = loose.filter((p) => p.include).reduce((t, p) => t + p.bal, 0); const actual = loose.reduce((t, p) => t + p.bal, 0);
+    total += counted; excluded += actual - counted;
+    rows.push({ bank: { id: null, name: 'No account', icon: 'wallet', currency: 'EUR' }, eur: round2(actual), counted: round2(counted), included: true, unassigned: 0, parts: loose });
+  }
+  return { total: round2(total), excluded: round2(excluded), rows };
 }
 
 export function paydayKeys(s, today) {
@@ -161,7 +237,7 @@ export function toEUR(s, amount, cur) {
 export function bankBalance(s, bank, pb = potBalances(s)) {
   if (bank.balance !== null && bank.balance !== undefined) return bank.balance;
   let t = 0;
-  for (const p of s.pots) if (p.kind !== 'spend' && p.bankId === bank.id) t += pb[p.id] || 0;
+  for (const p of [...s.pots, ...s.commitments]) if (p.bankId === bank.id) t += pb[p.id] || 0;
   if (s.savings.bankId === bank.id) t += pb.savings || 0;
   return t;
 }
@@ -179,9 +255,10 @@ export function interestEstimate(balance, ratePct, payout, today) {
 }
 
 // ---------- overview ----------
-export function summarize(s, key) {
+export function summarize(s, key, today = new Date()) {
   const m = s.months[key];
   if (!m) return null;
+  const charged = s.pots.reduce((t, p) => t + deductionDates(p, today).filter((d) => d.startsWith(key)).length * (p.deduct?.amount || 0), 0);
   const c = computeMonth(s, key);
   const left = m.closed?.left || {};
   const leftOf = (id) => left[id]?.left || 0;
@@ -201,13 +278,14 @@ export function summarize(s, key) {
   for (const p of [...investPots, ...savePots]) split.push({ label: p.name, amount: m.amounts[p.id] || 0, kept: true });
   split.push({ label: 'Savings', amount: c.savings + moved, kept: true });
   if (toShared) split.push({ label: 'Shared accounts', amount: toShared, kept: true });
-  return { key, closed: !!m.closed, salary: c.salary, spent: commitSpent + funSpent, funPlanned, funSpent, saved, invested, split };
+  if (charged) split.push({ label: 'Recurring charges', amount: charged, kept: false });
+  return { key, closed: !!m.closed, salary: c.salary, spent: commitSpent + funSpent + charged, funPlanned, funSpent, saved, invested, split };
 }
 export function sumSummaries(list) {
   const out = { salary: 0, spent: 0, funPlanned: 0, funSpent: 0, saved: 0, invested: 0, split: [] };
   const idx = {};
   for (const x of list) {
-    for (const k of ['salary', 'spent', 'funPlanned', 'funSpent', 'saved', 'invested']) out[k] += x[k];
+    for (const k of ['salary', 'spent', 'funPlanned', 'funSpent', 'saved', 'invested']) out[k] += x[k] || 0;
     for (const r of x.split) { if (!idx[r.label]) { idx[r.label] = { label: r.label, amount: 0, kept: r.kept }; out.split.push(idx[r.label]); } idx[r.label].amount += r.amount; }
   }
   return out;
@@ -241,7 +319,7 @@ export function sharedSummary(acc, members, entries, activeKey) {
   const per = {}, month = {};
   for (const [uid, md] of Object.entries(members || {})) {
     const byMonth = md?.contrib?.[acc.id] || {};
-    per[uid] = Object.values(byMonth).reduce((t, x) => t + (x.closed ? x.amt : 0), 0);
+    per[uid] = Object.entries(byMonth).reduce((t, [k, x]) => t + (k <= activeKey ? x.amt || 0 : 0), 0);
     month[uid] = byMonth[activeKey]?.amt || 0;
   }
   const ledger = (entries || []).filter((e) => e.accountId === acc.id).reduce((t, e) => t + (e.amount || 0), 0);

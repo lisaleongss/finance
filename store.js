@@ -1,7 +1,7 @@
 // Storage + login + household sharing.
 // Cloud mode = Firebase (email/password + Firestore). Local mode = localStorage (preview and tests only).
-import { firebaseConfig } from './config.js?v=2';
-import { newCode } from './logic.js?v=2';
+import { firebaseConfig } from './config.js?v=3';
+import { newCode } from './logic.js?v=3';
 
 const FB = 'https://www.gstatic.com/firebasejs/11.0.2/';
 const LOCAL_KEY = 'finapp-local-v1';
